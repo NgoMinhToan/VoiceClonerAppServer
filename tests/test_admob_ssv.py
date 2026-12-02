@@ -440,6 +440,45 @@ def test_ssv_callback_rejects_unknown_account(monkeypatch):
     assert res.status_code == 404
 
 
+def test_ssv_verification_test_callback_without_user_id_returns_ok(monkeypatch):
+    """AdMob's "verify URL" check sends a signed callback without `user_id`.
+
+    The console requires HTTP 200 to mark the callback URL verified, and no
+    account can be credited when `user_id` is absent.
+    """
+    private_key, public_pem = _keypair()
+
+    async def fake_fetch(url, force_refresh=False):
+        return {"1": public_pem}
+
+    monkeypatch.setattr(admob_ssv, "fetch_verifier_keys", fake_fetch)
+    _patch_ads(monkeypatch)
+
+    params = {
+        "ad_network": "5450213213286189855",
+        "ad_unit": "1234567890",
+        "reward_amount": "1",
+        "reward_item": "Token%20Reward",
+        "timestamp": "1796222377283",
+        "transaction_id": "123456789",
+    }
+    res = client.get(f"/ads/ssv?{_signed_url(private_key, params)}")
+
+    assert res.status_code == 200
+    assert res.text == "OK"
+
+    async def _claim_count():
+        async with AsyncSessionLocal() as db:
+            rows = await db.execute(
+                select(AdRewardClaim).where(
+                    AdRewardClaim.transaction_id == params["transaction_id"]
+                )
+            )
+            return len(rows.scalars().all())
+
+    assert asyncio.run(_claim_count()) == 0
+
+
 def test_ssv_callback_rejected_when_disabled(monkeypatch):
     _patch_ads(monkeypatch, enabled=False)
 

@@ -24,7 +24,7 @@ logger = logging.getLogger("VoiceClonerAppServer.AdsAPI")
 
 router = APIRouter(tags=["Ads"])
 
-_REQUIRED_SSV_PARAMS = ("transaction_id", "user_id", "signature", "key_id")
+_REQUIRED_SSV_PARAMS = ("transaction_id", "signature", "key_id")
 
 
 async def _resolve_account_across_tables(
@@ -86,10 +86,19 @@ async def admob_ssv_callback(request: Request, db: AsyncSession = Depends(get_db
             detail="Invalid AdMob SSV signature",
         )
 
+    # AdMob's "verify URL" check calls this endpoint without a user id, and an
+    # app that never set ServerSideVerificationOptions omits it too. The console
+    # only needs HTTP 200, and nobody can be credited without a user id, so
+    # acknowledge the callback without recording a claim.
+    user_id = params.get("user_id", "").strip()
+    if not user_id:
+        logger.info("Ignoring AdMob SSV callback without user_id (verification only)")
+        return PlainTextResponse("OK")
+
     ad_unit = params.get("ad_unit")
     ad_rewards_service.validate_reward_request(ad_unit)
 
-    account = await _resolve_account_across_tables(db, params["user_id"])
+    account = await _resolve_account_across_tables(db, user_id)
     if account is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
