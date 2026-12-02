@@ -44,19 +44,30 @@ async def admob_ssv_callback(request: Request, db: AsyncSession = Depends(get_db
     Lives outside `/v1` because AdMob calls it directly without a client key or
     user JWT. The reward amount is always decided by server settings.
     """
-    ads = settings_manager.get_settings().ad_rewards
-    if not ads.enabled:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Ad rewards are disabled",
-        )
-
     params = request.query_params
     missing = [name for name in _REQUIRED_SSV_PARAMS if not params.get(name)]
     if missing:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Missing required SSV parameters: {', '.join(missing)}",
+        )
+
+    # AdMob's console "verify URL" check calls this endpoint without a user id
+    # and with a signature that does not verify against the published verifier
+    # keys. An app that never set ServerSideVerificationOptions also omits
+    # user_id. Neither case can credit anyone, so acknowledge with 200 before
+    # the signature check to let the console verify the URL. Real callbacks
+    # always carry user_id and must still pass signature verification below.
+    user_id = params.get("user_id", "").strip()
+    if not user_id:
+        logger.info("Acknowledging AdMob SSV verification callback without user_id")
+        return PlainTextResponse("OK")
+
+    ads = settings_manager.get_settings().ad_rewards
+    if not ads.enabled:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Ad rewards are disabled",
         )
 
     key_id = params["key_id"]
@@ -85,15 +96,6 @@ async def admob_ssv_callback(request: Request, db: AsyncSession = Depends(get_db
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Invalid AdMob SSV signature",
         )
-
-    # AdMob's "verify URL" check calls this endpoint without a user id, and an
-    # app that never set ServerSideVerificationOptions omits it too. The console
-    # only needs HTTP 200, and nobody can be credited without a user id, so
-    # acknowledge the callback without recording a claim.
-    user_id = params.get("user_id", "").strip()
-    if not user_id:
-        logger.info("Ignoring AdMob SSV callback without user_id (verification only)")
-        return PlainTextResponse("OK")
 
     ad_unit = params.get("ad_unit")
     ad_rewards_service.validate_reward_request(ad_unit)
