@@ -479,6 +479,31 @@ def test_ssv_verification_test_callback_without_user_id_returns_ok(monkeypatch):
     assert asyncio.run(_claim_count()) == 0
 
 
+def test_ssv_verification_test_callback_accepts_unverifiable_signature(monkeypatch):
+    """The console's verify-URL request signature does not match Google's keys.
+
+    It must still get HTTP 200 (and credit nobody) without fetching verifier
+    keys, otherwise AdMob can never validate the callback URL.
+    """
+    async def fail_fetch(*args, **kwargs):
+        raise AssertionError("verification callbacks must not fetch verifier keys")
+
+    monkeypatch.setattr(admob_ssv, "fetch_verifier_keys", fail_fetch)
+    _patch_ads(monkeypatch)
+
+    query = (
+        "ad_network=5450213213286189855&ad_unit=1234567890&reward_amount=1"
+        "&reward_item=Token%20Reward&timestamp=1796223791623"
+        "&transaction_id=123456789"
+        "&signature=MEUCIQCEID9jUjTjOh9C-RFnK1knt1H-1weMdp_uY80J3Yy5sgIgTJBuEAlSFDQCIxyaLnhmWLU7xGs3oW1H5Q7WJG2V1bc"
+        "&key_id=3335741209"
+    )
+    res = client.get(f"/ads/ssv?{query}")
+
+    assert res.status_code == 200
+    assert res.text == "OK"
+
+
 def test_ssv_callback_rejected_when_disabled(monkeypatch):
     _patch_ads(monkeypatch, enabled=False)
 

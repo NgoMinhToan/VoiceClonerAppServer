@@ -136,7 +136,7 @@ Environment variables cover infrastructure and deployment only:
 
 | Method | Path | Purpose |
 | :--- | :--- | :--- |
-| `GET` | `/ads/ssv` | AdMob server-side verification callback (outside `/v1`; no client key or JWT, ECDSA signature-checked; callbacks without `user_id` return 200 without crediting) |
+| `GET` | `/ads/ssv` | AdMob server-side verification callback (outside `/v1`; no client key or JWT, ECDSA signature-checked for callbacks with `user_id`; console verification callbacks without `user_id` return 200 before signature checks and never credit) |
 | `GET` | `/v1/ads/config` | Rewarded-ad configuration and remaining ad allowance for the caller |
 
 ### System
