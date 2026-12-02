@@ -337,6 +337,22 @@ async def test_disallowed_ad_unit_raises_403_without_claim(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_allowed_ad_unit_matches_full_id_and_ssv_suffix(monkeypatch):
+    """SSV reports the bare unit id while settings use the full publisher form."""
+    _patch_ads(
+        monkeypatch,
+        chars_per_ad=250,
+        allowed_ad_unit_ids=["ca-app-pub-1960545769233041/8738328774"],
+    )
+    async with _session(_anon()) as (db, account):
+        assert await _credit(db, "tx-suffix", account.id, "8738328774") == 250
+        assert await _credit(db, "tx-full", account.id, "ca-app-pub-1960545769233041/8738328774") == 250
+        with pytest.raises(HTTPException) as exc_info:
+            await _credit(db, "tx-other", account.id, "1234567890")
+        assert exc_info.value.status_code == 403
+
+
+@pytest.mark.asyncio
 async def test_disabled_rewards_raise_403(monkeypatch):
     _patch_ads(monkeypatch, enabled=False)
     async with _session(_anon()) as (db, account):
