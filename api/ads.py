@@ -52,24 +52,7 @@ async def admob_ssv_callback(request: Request, db: AsyncSession = Depends(get_db
             detail=f"Missing required SSV parameters: {', '.join(missing)}",
         )
 
-    # AdMob's console "verify URL" check calls this endpoint without a user id
-    # and with a signature that does not verify against the published verifier
-    # keys. An app that never set ServerSideVerificationOptions also omits
-    # user_id. Neither case can credit anyone, so acknowledge with 200 before
-    # the signature check to let the console verify the URL. Real callbacks
-    # always carry user_id and must still pass signature verification below.
-    user_id = params.get("user_id", "").strip()
-    if not user_id:
-        logger.info("Acknowledging AdMob SSV verification callback without user_id")
-        return PlainTextResponse("OK")
-
     ads = settings_manager.get_settings().ad_rewards
-    if not ads.enabled:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Ad rewards are disabled",
-        )
-
     key_id = params["key_id"]
     verifier_url = ads.ssv_verifier_url
     try:
@@ -95,6 +78,21 @@ async def admob_ssv_callback(request: Request, db: AsyncSession = Depends(get_db
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Invalid AdMob SSV signature",
+        )
+
+    # AdMob's console "verify URL" check and an app that never set
+    # ServerSideVerificationOptions both omit user_id. A signature-checked
+    # callback without user_id cannot credit anyone, so acknowledge it with 200
+    # (the console needs that) without recording a claim.
+    user_id = params.get("user_id", "").strip()
+    if not user_id:
+        logger.info("Acknowledging AdMob SSV verification callback without user_id")
+        return PlainTextResponse("OK")
+
+    if not ads.enabled:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Ad rewards are disabled",
         )
 
     ad_unit = params.get("ad_unit")

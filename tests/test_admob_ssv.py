@@ -54,8 +54,11 @@ def _signed_query(
     private_key, params: dict[str, str], key_id: str = "1"
 ) -> tuple[str, str, str]:
     raw = "&".join(f"{k}={v}" for k, v in params.items())
-    signature = private_key.sign(raw.encode(), ec.ECDSA(hashes.SHA256()))
-    return raw, base64.b64encode(signature).decode(), key_id
+    # AdMob signs the URL-decoded query; mirror it with a base64url signature.
+    content = admob_ssv.build_signed_content(raw)
+    signature = private_key.sign(content.encode(), ec.ECDSA(hashes.SHA256()))
+    encoded = base64.urlsafe_b64encode(signature).decode().rstrip("=")
+    return raw, encoded, key_id
 
 
 def _signed_url(private_key, params: dict[str, str], key_id: str = "1") -> str:
@@ -228,6 +231,35 @@ def test_build_signed_content_drops_signature_and_key_id_in_order():
     )
 
 
+def test_build_signed_content_url_decodes_values():
+    raw = "ad_unit=unit-1&reward_item=Token%20Reward&user_id=u1"
+    assert admob_ssv.build_signed_content(raw) == (
+        "ad_unit=unit-1&reward_item=Token Reward&user_id=u1"
+    )
+
+
+def test_signature_verifies_with_url_encoded_values_and_base64url_signature():
+    """Regression: AdMob signs decoded values and emits base64url signatures.
+
+    Signed content, signature encoding, and padding are all taken from a real
+    AdMob callback captured in production.
+    """
+    private_key, public_pem = _keypair()
+    raw = (
+        "ad_network=5450213213286189855&ad_unit=8738328774&reward_amount=1"
+        "&reward_item=Token%20Reward&timestamp=1796226792752"
+        "&transaction_id=000661a8a1d1d7e700b724b6842d8bcc"
+        "&user_id=1cb411fc-6f60-4d45-b1fd-1c8696959409"
+    )
+    signature = private_key.sign(
+        admob_ssv.build_signed_content(raw).encode(), ec.ECDSA(hashes.SHA256())
+    )
+    # base64url, unpadded, as AdMob sends it.
+    encoded = base64.urlsafe_b64encode(signature).decode().rstrip("=")
+
+    assert admob_ssv.verify_signature(raw, encoded, "1", {"1": public_pem}) is True
+
+
 # ---------------------------------------------------------------------------
 # Crediting service
 # ---------------------------------------------------------------------------
@@ -302,6 +334,22 @@ async def test_disallowed_ad_unit_raises_403_without_claim(monkeypatch):
         await db.refresh(account)
         assert account.bonus_tts_chars == 0
         assert await _claims(db) == []
+
+
+@pytest.mark.asyncio
+async def test_allowed_ad_unit_matches_full_id_and_ssv_suffix(monkeypatch):
+    """SSV reports the bare unit id while settings use the full publisher form."""
+    _patch_ads(
+        monkeypatch,
+        chars_per_ad=250,
+        allowed_ad_unit_ids=["ca-app-pub-1960545769233041/8738328774"],
+    )
+    async with _session(_anon()) as (db, account):
+        assert await _credit(db, "tx-suffix", account.id, "8738328774") == 250
+        assert await _credit(db, "tx-full", account.id, "ca-app-pub-1960545769233041/8738328774") == 250
+        with pytest.raises(HTTPException) as exc_info:
+            await _credit(db, "tx-other", account.id, "1234567890")
+        assert exc_info.value.status_code == 403
 
 
 @pytest.mark.asyncio
@@ -477,31 +525,6 @@ def test_ssv_verification_test_callback_without_user_id_returns_ok(monkeypatch):
             return len(rows.scalars().all())
 
     assert asyncio.run(_claim_count()) == 0
-
-
-def test_ssv_verification_test_callback_accepts_unverifiable_signature(monkeypatch):
-    """The console's verify-URL request signature does not match Google's keys.
-
-    It must still get HTTP 200 (and credit nobody) without fetching verifier
-    keys, otherwise AdMob can never validate the callback URL.
-    """
-    async def fail_fetch(*args, **kwargs):
-        raise AssertionError("verification callbacks must not fetch verifier keys")
-
-    monkeypatch.setattr(admob_ssv, "fetch_verifier_keys", fail_fetch)
-    _patch_ads(monkeypatch)
-
-    query = (
-        "ad_network=5450213213286189855&ad_unit=1234567890&reward_amount=1"
-        "&reward_item=Token%20Reward&timestamp=1796223791623"
-        "&transaction_id=123456789"
-        "&signature=MEUCIQCEID9jUjTjOh9C-RFnK1knt1H-1weMdp_uY80J3Yy5sgIgTJBuEAlSFDQCIxyaLnhmWLU7xGs3oW1H5Q7WJG2V1bc"
-        "&key_id=3335741209"
-    )
-    res = client.get(f"/ads/ssv?{query}")
-
-    assert res.status_code == 200
-    assert res.text == "OK"
 
 
 def test_ssv_callback_rejected_when_disabled(monkeypatch):

@@ -1,15 +1,18 @@
 """AdMob server-side verification (SSV) helpers.
 
-AdMob signs the reward callback query with ECDSA-SHA256 over the raw query
-string with the `signature` and `key_id` parameters removed, preserving the
-order of the remaining parameters. Public verifier keys are published as JSON
-by Google and cached in memory.
+AdMob signs the reward callback query with ECDSA-SHA256 over the query string
+with the `signature` and `key_id` parameters removed, parameter values
+URL-decoded, and the remaining parameter order preserved. The signature itself
+is base64url-encoded. Public verifier keys are published as JSON by Google and
+cached in memory.
 """
 
 import base64
+import binascii
 import logging
 import time
 from typing import Dict, Tuple
+from urllib.parse import unquote
 
 import httpx
 from cryptography.exceptions import InvalidSignature
@@ -36,8 +39,9 @@ _last_fetch_failure: Dict[str, float] = {}
 def build_signed_content(raw_query: str) -> str:
     """Rebuild the signed content from a raw query string.
 
-    Drops `signature` and `key_id` while preserving the order and the exact
-    encoding of every other parameter.
+    Drops `signature` and `key_id`, preserves parameter order, and URL-decodes
+    each value: AdMob signs the decoded values (for example
+    `reward_item=Token%20Reward` is signed as `reward_item=Token Reward`).
     """
     if not raw_query:
         return ""
@@ -46,11 +50,17 @@ def build_signed_content(raw_query: str) -> str:
     for part in raw_query.split("&"):
         if not part:
             continue
-        name = part.split("=", 1)[0]
+        name, _, value = part.partition("=")
         if name in _SIGNATURE_PARAM_NAMES:
             continue
-        signed_parts.append(part)
+        signed_parts.append(f"{name}={unquote(value)}")
     return "&".join(signed_parts)
+
+
+def _decode_signature(signature: str) -> bytes:
+    """Decode AdMob's base64url signature, tolerating missing padding."""
+    padded = signature + "=" * (-len(signature) % 4)
+    return base64.b64decode(padded, altchars=b"-_", validate=True)
 
 
 def verify_signature(
@@ -67,12 +77,12 @@ def verify_signature(
             logger.warning("AdMob verifier key %s is not an EC public key", key_id)
             return False
         public_key.verify(
-            base64.b64decode(signature, validate=True),
+            _decode_signature(signature),
             build_signed_content(raw_query).encode("utf-8"),
             ec.ECDSA(hashes.SHA256()),
         )
         return True
-    except (InvalidSignature, ValueError, TypeError):
+    except (InvalidSignature, ValueError, binascii.Error, TypeError):
         return False
 
 

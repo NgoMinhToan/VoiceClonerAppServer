@@ -48,6 +48,17 @@ def _business_day_start_utc() -> datetime:
     return local_midnight.astimezone(timezone.utc).replace(tzinfo=None)
 
 
+def _ad_unit_suffix(ad_unit: str) -> str:
+    """Return the unit id without its publisher prefix.
+
+    AdMob's SSV callback reports `ad_unit` as the bare unit id (for example
+    `8738328774`), while the console and settings use the full
+    `ca-app-pub-<publisher>/<unit>` form. Compare on the suffix so both
+    spellings match.
+    """
+    return ad_unit.strip().rsplit("/", 1)[-1]
+
+
 def validate_reward_request(ad_unit: Optional[str]) -> None:
     """Reject reward requests when ads are disabled or the ad unit is not allowed."""
     ads = settings_manager.get_settings().ad_rewards
@@ -56,11 +67,13 @@ def validate_reward_request(ad_unit: Optional[str]) -> None:
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Ad rewards are disabled",
         )
-    if ads.allowed_ad_unit_ids and ad_unit not in ads.allowed_ad_unit_ids:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Ad unit is not allowed",
-        )
+    if ads.allowed_ad_unit_ids:
+        allowed = {_ad_unit_suffix(unit) for unit in ads.allowed_ad_unit_ids}
+        if not ad_unit or _ad_unit_suffix(ad_unit) not in allowed:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Ad unit is not allowed",
+            )
 
 
 async def _count_credited_claims_today(
