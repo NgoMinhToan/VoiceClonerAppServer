@@ -1,11 +1,12 @@
 import hashlib
 import hmac
+import ipaddress
 import logging
 import os
 import re
 import secrets
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 import bcrypt
 from fastapi import Cookie, Depends, Header, HTTPException, Query, Request, status
@@ -40,13 +41,52 @@ pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/v1/auth/login", auto_error=False)
 
-JWT_SECRET_KEY = os.getenv("JWT_SECRET_KEY", "dev_secret_key_please_change_in_production_min_64_chars_length")
+INSECURE_DEFAULT_JWT_SECRET = "dev_secret_key_please_change_in_production_min_64_chars_length"
+MIN_JWT_SECRET_LENGTH = 32
+JWT_SECRET_KEY = os.getenv("JWT_SECRET_KEY") or INSECURE_DEFAULT_JWT_SECRET
 JWT_ALGORITHM = os.getenv("JWT_ALGORITHM", "HS256")
 ACCESS_TOKEN_EXPIRE_MINUTES = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "15"))
 REFRESH_TOKEN_EXPIRE_DAYS = int(os.getenv("REFRESH_TOKEN_EXPIRE_DAYS", "7"))
 GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "")
 
 logger = logging.getLogger(__name__)
+
+
+def _env_flag(name: str) -> bool:
+    return os.getenv(name, "").strip().lower() in ("1", "true", "yes")
+
+
+def jwt_secret_problem(secret: str) -> Optional[str]:
+    """Describe why `secret` must not sign tokens, or return None when it is usable."""
+    if not secret or secret == INSECURE_DEFAULT_JWT_SECRET:
+        return "JWT_SECRET_KEY is not set (the built-in development default is public)"
+    if len(secret) < MIN_JWT_SECRET_LENGTH:
+        return f"JWT_SECRET_KEY is shorter than {MIN_JWT_SECRET_LENGTH} characters"
+    return None
+
+
+def ensure_secure_jwt_secret() -> None:
+    """Refuse to start with a forgeable signing key.
+
+    Anyone who knows the signing key can mint an access token for any account,
+    so an unset or default key fails closed unless ALLOW_INSECURE_JWT_SECRET is
+    set explicitly for local development.
+    """
+    problem = jwt_secret_problem(JWT_SECRET_KEY)
+    if problem is None:
+        return
+    if _env_flag("ALLOW_INSECURE_JWT_SECRET"):
+        logger.warning("%s; continuing because ALLOW_INSECURE_JWT_SECRET is set.", problem)
+        return
+    raise RuntimeError(
+        f"{problem}. Generate one with `python -c \"import secrets; print(secrets.token_urlsafe(48))\"` "
+        "or set ALLOW_INSECURE_JWT_SECRET=1 for local development only."
+    )
+
+
+def google_client_ids() -> List[str]:
+    """OAuth client ids whose Google ID tokens are accepted (comma-separated env)."""
+    return [cid.strip() for cid in GOOGLE_CLIENT_ID.split(",") if cid.strip()]
 
 DASHBOARD_SESSION_COOKIE = "vc_dashboard_session"
 DASHBOARD_SESSION_TTL_SECONDS = 8 * 60 * 60
@@ -89,22 +129,47 @@ def has_valid_dashboard_session(request: Request) -> bool:
     return verify_dashboard_session_token(token, key)
 
 
+def _ip_in_networks(ip: str, networks: List[str]) -> bool:
+    try:
+        address = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    for cidr in networks:
+        try:
+            if address in ipaddress.ip_network(cidr.strip(), strict=False):
+                return True
+        except ValueError:
+            logger.warning("Ignoring invalid trusted_proxies entry: %r", cidr)
+    return False
+
+
 def resolve_client_ip(request: Request) -> str:
     """Return the caller IP, honoring X-Forwarded-For only when trusted.
 
-    Uses the rightmost non-empty hop rather than the leftmost one: the leftmost
-    value is client-supplied and can be spoofed to evade per-IP rate limits,
-    while the rightmost value is the one appended by the nearest trusted proxy.
+    Hops are read from the right: the leftmost value is client-supplied and can
+    be spoofed to evade per-IP limits, while each proxy appends the address it
+    saw. With `trusted_proxies` set, X-Forwarded-For is honored only when the
+    direct peer is one of those proxies, and trusted hops are skipped so the
+    result is the first address no trusted proxy vouches for. Without it, the
+    rightmost hop is used, which is only safe when every request arrives
+    through the proxy.
     """
+    peer = request.client.host if request.client else "unknown"
     security = settings_manager.get_settings().security
-    if security.trust_forwarded_for:
-        forwarded_for = request.headers.get("x-forwarded-for")
-        if forwarded_for:
-            for hop in reversed(forwarded_for.split(",")):
-                candidate = hop.strip()
-                if candidate:
-                    return candidate
-    return request.client.host if request.client else "unknown"
+    if not security.trust_forwarded_for:
+        return peer
+    trusted = security.trusted_proxies
+    if trusted and not _ip_in_networks(peer, trusted):
+        return peer
+    forwarded_for = request.headers.get("x-forwarded-for")
+    if not forwarded_for:
+        return peer
+    hops = [hop.strip() for hop in forwarded_for.split(",") if hop.strip()]
+    for hop in reversed(hops):
+        if trusted and _ip_in_networks(hop, trusted):
+            continue
+        return hop
+    return hops[0] if hops else peer
 
 
 def hash_password(password: str) -> str:
@@ -154,20 +219,38 @@ def decode_token(token: str) -> Dict[str, Any]:
 
 
 def verify_google_id_token(token_str: str) -> Optional[Dict[str, Any]]:
+    """Verify a Google ID token issued to one of our OAuth clients.
+
+    Fails closed when GOOGLE_CLIENT_ID is unset: without an audience check a
+    token minted for any other app would be accepted, and accounts are linked
+    by email. The email must also be verified by Google for the same reason.
+    """
+    allowed_audiences = google_client_ids()
+    if not allowed_audiences:
+        logger.error("Google sign-in rejected: GOOGLE_CLIENT_ID is not configured.")
+        return None
     try:
         from google.auth.transport import requests as google_requests
         from google.oauth2 import id_token
-        audience = GOOGLE_CLIENT_ID if GOOGLE_CLIENT_ID else None
         id_info = id_token.verify_oauth2_token(
             token_str,
             google_requests.Request(),
-            audience=audience,
+            audience=allowed_audiences if len(allowed_audiences) > 1 else allowed_audiences[0],
         )
-        return id_info
     except Exception as exc:
         # Never log the token itself; the message is what identifies misconfiguration.
         logger.warning("Google ID token verification failed: %s: %s", type(exc).__name__, exc)
         return None
+    if id_info.get("aud") not in allowed_audiences:
+        logger.warning("Google ID token rejected: audience is not an allowed client id.")
+        return None
+    if id_info.get("email_verified") not in (True, "true", "True"):
+        logger.warning("Google ID token rejected: email is not verified.")
+        return None
+    if not (id_info.get("email") or "").strip():
+        logger.warning("Google ID token rejected: no email claim.")
+        return None
+    return id_info
 
 
 async def get_current_user(

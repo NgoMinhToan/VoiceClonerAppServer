@@ -16,7 +16,11 @@ from VoiceClonerAppServer.core.accounts import (
 from VoiceClonerAppServer.core.database import get_db
 from VoiceClonerAppServer.core.redis_client import (
     blacklist_token,
+    clear_login_failures,
     get_daily_usage,
+    is_login_locked,
+    is_token_blacklisted,
+    record_login_failure,
 )
 from VoiceClonerAppServer.core.security import (
     create_access_token,
@@ -138,15 +142,25 @@ async def register(req: RegisterRequest, db: AsyncSession = Depends(get_db)):
 async def login(req: LoginRequest, db: AsyncSession = Depends(get_db)):
     """User authentication with email and password."""
     email = req.email.strip().lower()
+    # Throttle per account rather than per IP: behind a reverse proxy every
+    # caller can share one address, and guessing targets a single account.
+    if await is_login_locked(email):
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Bạn đã nhập sai mật khẩu quá nhiều lần. Vui lòng thử lại sau ít phút.",
+        )
+
     stmt = select(User).where(User.email == email)
     res = await db.execute(stmt)
     user = res.scalar_one_or_none()
 
     if not user or not user.password_hash or not verify_password(req.password, user.password_hash):
+        await record_login_failure(email)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Email hoặc mật khẩu không chính xác",
         )
+    await clear_login_failures(email)
 
     # Count cloned voices
     count_stmt = select(func.count(Voice.id)).where(Voice.user_id == user.id)
@@ -245,6 +259,9 @@ async def google_auth(req: GoogleAuthRequest, db: AsyncSession = Depends(get_db)
 @router.post("/refresh", response_model=RefreshTokenResponse)
 async def refresh_token(req: RefreshRequest, db: AsyncSession = Depends(get_db)):
     """Issue a new access token using a valid refresh token."""
+    # Logout blacklists the refresh token; without this check it stays usable.
+    if await is_token_blacklisted(req.refresh_token):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Token đã bị vô hiệu hóa")
     try:
         payload = decode_token(req.refresh_token)
         if payload.get("type") != "refresh":

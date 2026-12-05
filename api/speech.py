@@ -36,6 +36,12 @@ logger = logging.getLogger("VoiceClonerAppServer.SpeechAPI")
 
 router = APIRouter(tags=["Speech"])
 
+# Speed and pitch are applied by the client player; the worker always renders
+# neutral audio so one cached recording serves every playback setting.
+NEUTRAL_SPEED = 1.0
+NEUTRAL_PITCH = 0
+DEFAULT_PREVIEW_EMOTION = 85
+
 
 def _build_audio_response(
     audio_bytes: bytes,
@@ -117,16 +123,26 @@ async def create_speech(
     if not input_text:
         raise HTTPException(status_code=400, detail="Văn bản cần tổng hợp không được để trống.")
 
+    # Speaker references are resolved server-side from the caller's own clones.
+    # A client-supplied reference would be cached under the voice_id it names,
+    # serving one caller's voice to everyone and bypassing clone-slot rules.
+    if request.ref_npz_base64 or request.ref_npz_path or request.ref_audio_path:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Không hỗ trợ gửi trực tiếp dữ liệu giọng tham chiếu; hãy dùng voice_id của giọng đã clone.",
+        )
+
     char_count = len(input_text)
     voice_name = request.voice_id or request.voice or "minh_duc"
     response_format = (request.response_format or request.format or "wav").lower()
+    emotion = request.emotion_level if request.emotion_level is not None else request.emotion
     client_name = client_key.name if client_key else current_user.full_name
     client_id = client_key.id if client_key else current_user.id
     client_timeout_sec = float(x_client_timeout) if (x_client_timeout is not None and x_client_timeout > 0) else 120.0
 
     logger.info(
-        f"🎙️ [TTS REQUEST] voice='{voice_name}' | text='{input_text[:50]}...' ({char_count} chars) | "
-        f"user='{current_user.email}' | client='{client_name}' | format={response_format}"
+        f"🎙️ [TTS REQUEST] voice='{voice_name}' | {char_count} chars | "
+        f"user_id='{current_user.id}' | client='{client_name}' | format={response_format}"
     )
 
     # 3. Check user limits
@@ -151,7 +167,6 @@ async def create_speech(
         )
 
     # Step 0: Resolve voice and cloned embeddings & IDOR check (before cache or in-flight lookups)
-    ref_npz_base64 = request.ref_npz_base64
     db_clone_voice: Optional[Voice] = None
 
     stmt = select(Voice).where(Voice.id == voice_name)
@@ -165,12 +180,15 @@ async def create_speech(
         # The embedding is resolved lazily after the cache checks, so a cached
         # recording still plays when a legacy clone has no .npz on disk.
 
-    # Step 1: Standard Audio Cache Check (deterministic SHA-256 excluding speed/pitch for player-side tuning)
+    # Step 1: Standard Audio Cache Check. Speed and pitch are applied by the
+    # player and never reach the worker, so they stay out of the key; emotion
+    # changes the synthesized audio, so it is part of it.
     cache_key = cache_service.get_cache_key(
         voice_id=voice_name,
         text=input_text,
         smart_pause=request.smart_pause,
         sample_rate=48000,
+        emotion=emotion,
     )
     cached_file = cache_service.get_cached_file(cache_key)
 
@@ -231,7 +249,7 @@ async def create_speech(
 
         logger.info(
             f"🏷️ [UNBILLED CACHE CLAIMED] voice='{voice_name}', text_len={char_count} -> Promoted to standard cache "
-            f"and billed {char_count} characters to user '{current_user.email}'"
+            f"and billed {char_count} characters to user_id '{current_user.id}'"
         )
 
         return _build_audio_response(wav_bytes, response_format, duration_ms, cache_status="HIT-CLAIMED", worker_id="cache")
@@ -243,7 +261,7 @@ async def create_speech(
 
     if not is_creator:
         t_waiter = time.perf_counter()
-        logger.info(f"⏳ [IN-FLIGHT WAITER] Joined active TTS job for key {cache_key[:12]}... (user='{current_user.email}')")
+        logger.info(f"⏳ [IN-FLIGHT WAITER] Joined active TTS job for key {cache_key[:12]}... (user_id='{current_user.id}')")
 
         waiter_disconnected = False
 
@@ -343,7 +361,7 @@ async def create_speech(
                     )
 
                     logger.info(
-                        f"🏷️ [IN-FLIGHT UNBILLED CLAIMED] voice='{voice_name}', text_len={char_count} -> Billed {char_count} chars to waiter '{current_user.email}'"
+                        f"🏷️ [IN-FLIGHT UNBILLED CLAIMED] voice='{voice_name}', text_len={char_count} -> Billed {char_count} chars to waiter user_id '{current_user.id}'"
                     )
 
                     return _build_audio_response(audio_bytes, response_format, duration_ms, cache_status="HIT-CLAIMED", worker_id="cache")
@@ -405,7 +423,7 @@ async def create_speech(
 
     try:
         async def _execute_synthesis():
-            ref_b64 = ref_npz_base64
+            ref_b64 = None
             if db_clone_voice is not None:
                 try:
                     ref_b64 = await resolve_clone_reference(
@@ -420,12 +438,14 @@ async def create_speech(
                 max_concurrent=user_concurrent,
                 max_waiters=user_queue,
             ):
+                # Speed and pitch are player-side: the cached recording must be
+                # neutral, or a cache hit would replay one caller's tempo to all.
                 return await model_dispatcher.synthesize(
                     text=input_text,
                     voice=voice_name,
-                    speed=request.speed,
-                    pitch=request.pitch,
-                    emotion=request.emotion_level if request.emotion_level is not None else request.emotion,
+                    speed=NEUTRAL_SPEED,
+                    pitch=NEUTRAL_PITCH,
+                    emotion=emotion,
                     denoise=request.denoise,
                     smart_pause=request.smart_pause,
                     response_format=response_format,
@@ -626,11 +646,13 @@ async def preview_voice(
             detail="Bạn đã gửi quá nhiều yêu cầu. Vui lòng thử lại sau.",
         )
 
+    preview_emotion = DEFAULT_PREVIEW_EMOTION if request.emotion is None else request.emotion
     preview_cache_key = cache_service.get_cache_key(
         voice_id=f"preview_{voice_id}",
         text=sample_text,
         smart_pause=True,
         sample_rate=48000,
+        emotion=preview_emotion,
     )
     cached_preview = cache_service.get_cached_file(preview_cache_key)
     if cached_preview:
@@ -679,9 +701,9 @@ async def preview_voice(
             audio_bytes, exec_sec, worker_id = await model_dispatcher.synthesize(
                 text=sample_text,
                 voice=voice_id,
-                speed=request.speed or 1.0,
-                pitch=request.pitch or 0,
-                emotion=request.emotion or 85,
+                speed=NEUTRAL_SPEED,
+                pitch=NEUTRAL_PITCH,
+                emotion=preview_emotion,
                 response_format="wav",
                 ref_audio_path=None,
                 ref_npz_base64=ref_npz_base64,

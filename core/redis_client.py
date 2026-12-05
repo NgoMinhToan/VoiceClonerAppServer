@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import logging
 import os
 import time
@@ -286,6 +287,42 @@ async def check_rate_limit(user_id: str, max_requests: int = RATE_LIMIT_REQUESTS
         return True
     except Exception:
         return True
+
+
+LOGIN_FAILURE_LIMIT = int(os.getenv("LOGIN_FAILURE_LIMIT", "10"))
+LOGIN_FAILURE_WINDOW_SECONDS = int(os.getenv("LOGIN_FAILURE_WINDOW_SECONDS", "900"))
+
+
+def _login_failure_key(email: str) -> str:
+    # Hash the address so Redis never holds raw emails.
+    digest = hashlib.sha256(email.strip().lower().encode("utf-8")).hexdigest()[:32]
+    return f"login_fail:{digest}"
+
+
+async def is_login_locked(email: str) -> bool:
+    """True when `email` has too many recent failed password attempts."""
+    try:
+        raw = await redis_client.get(_login_failure_key(email))
+        return int(raw or 0) >= LOGIN_FAILURE_LIMIT
+    except Exception:
+        return False
+
+
+async def record_login_failure(email: str) -> None:
+    key = _login_failure_key(email)
+    try:
+        count = await redis_client.incrby(key, 1)
+        if count == 1:
+            await redis_client.expire(key, LOGIN_FAILURE_WINDOW_SECONDS)
+    except Exception as e:
+        logger.warning(f"Could not record failed login attempt: {e}")
+
+
+async def clear_login_failures(email: str) -> None:
+    try:
+        await redis_client.delete(_login_failure_key(email))
+    except Exception:
+        pass
 
 
 async def blacklist_token(token: str, ttl_seconds: int = 86400) -> None:
