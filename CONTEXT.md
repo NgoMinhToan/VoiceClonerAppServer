@@ -42,10 +42,13 @@ Central API gateway and reverse proxy for the Voice Cloner platform. It terminat
 - 3-tier keys plus user JWTs. All `/v1/*` client routes require an active client key; management routes accept `X-Management-Key`, the `management_key` query, or a dashboard session cookie; speech, preview, and clone require a user token.
 - Access tokens carry an `acct` claim (`user` or `anonymous`) and resolve against `users` or `anonymous_users`; refresh preserves `acct`, and legacy tokens without the claim are treated as normal users.
 - Anonymous install accounts live in the separate `anonymous_users` table, keyed by the unique client-generated UUID `install_id` with the synthetic email `anon+<install_id>@anonymous.local`. `POST /v1/auth/anonymous` creates or resumes the account and recreates it if the row is missing (a desync after a database reset), rather than failing. New accounts use `default_anonymous_limits` with `max_cloned_slots = 0`; profile responses expose `bonus_tts_chars`.
-- Anonymous signups are rate-limited per IP per business day (`anon_signup:{ip}:{date}` in Redis, `anonymous_signup_per_ip_per_day`); only new accounts count, and `X-Forwarded-For` is honored only when `trust_forwarded_for` is enabled.
+- Anonymous signups are rate-limited per IP per business day (`anon_signup:{ip}:{date}` in Redis, `anonymous_signup_per_ip_per_day`); only new accounts count, and `X-Forwarded-For` is honored only when `trust_forwarded_for` is enabled. With `trusted_proxies` (CIDRs) set, the header is used only when the direct peer is a trusted proxy, and trusted hops are skipped from the right. `client_ip_header` (e.g. `CF-Connecting-IP`) names a CDN-set header that takes precedence over `X-Forwarded-For` under the same trust check; behind Cloudflare the rightmost `X-Forwarded-For` hop is a Cloudflare edge, so this header is what identifies the client. Behind a reverse proxy without forwarding trust, every caller shares the proxy's IP and therefore one signup bucket.
 - Anonymous accounts cannot clone voices: `POST /v1/voices/clone` returns 403 before the slot check.
 - Anonymous accounts are managed through `GET`, `PATCH`, and `DELETE /v1/management/anonymous-users[/{id}]`: the list reports today's TTS usage and `bonus_tts_chars`, `PATCH` accepts `full_name` and the per-account limits but rejects `max_cloned_slots` with 400, and `DELETE` removes the account with its daily usage rows.
-- Access tokens 15 minutes, refresh tokens 7 days; revoked tokens are blacklisted in Redis.
+- Access tokens 15 minutes, refresh tokens 7 days; revoked tokens are blacklisted in Redis, and `/v1/auth/refresh` rejects a blacklisted refresh token.
+- `JWT_SECRET_KEY` must be set (32+ characters): startup fails closed on the public development default unless `ALLOW_INSECURE_JWT_SECRET=1`.
+- Google sign-in fails closed when `GOOGLE_CLIENT_ID` is empty, checks the audience against its comma-separated ids, and requires `email_verified`, because accounts are linked by email.
+- Password logins are throttled per account (hashed email key `login_fail:*`, `LOGIN_FAILURE_LIMIT` in `LOGIN_FAILURE_WINDOW_SECONDS`), not per IP, so callers sharing a proxy IP do not lock each other out; a successful login clears the counter.
 - Default per-user limits: 3 cloned slots, 50,000 chars/day, 60 requests/minute, 2,000 chars per speech, 250 chars per preview, 1 concurrent stream, 1 queue waiter.
 - Limits are copied onto each user row at registration and editable per user through the dashboard or `PATCH /v1/management/users/{id}`.
 - Rate limiting uses a Cloudflare-style sliding-window counter with weighted previous-minute data.
@@ -62,7 +65,10 @@ Central API gateway and reverse proxy for the Voice Cloner platform. It terminat
 - Singleflight: one worker job per cache key; waiters share an `asyncio.Future` without consuming concurrency slots.
 - Quota and rate limits are checked per user; failures roll back quota. `consume_speech_quota` spills overflow into bonus characters, and `persist_daily_usage` writes to `daily_usages` or `anonymous_daily_usages` by account type.
 - Client disconnect is detected by an active `receive()` watcher plus a `X-Client-Timeout` fallback; abandoned waiters return 499.
-- Cache key: `sha256(voice_id:normalized_text:smart_pause:48000hz)`. Speed and pitch are client-side.
+- Cache key: `sha256(voice_id:normalized_text:smart_pause:e{emotion}:48000hz)`. Speed and pitch are client-side: workers always receive speed `1.0` and pitch `0`, so a cached recording is neutral. Emotion changes the audio and is part of the key; preview keys use the preview emotion (default 85).
+- Speech requests carrying `ref_npz_base64`, `ref_npz_path`, or `ref_audio_path` are rejected with 400: a client-supplied reference would be cached under the named `voice_id` and served to everyone. Clones are referenced by `voice_id` and resolved server-side after the ownership check.
+- `run_periodic_cleanup` evicts cache files (standard and unbilled) unused for `audio_cache.ttl_days`, then least-recently-used files above `max_size_mb`, and temp files older than 1 h; cache hits refresh file mtime.
+- Clone uploads are read in chunks and capped at 25 MB (413).
 
 ## 5. Worker Routing
 

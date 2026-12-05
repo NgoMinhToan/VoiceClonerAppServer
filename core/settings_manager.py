@@ -32,6 +32,14 @@ class SecurityConfig(BaseModel):
     require_client_api_key: bool = Field(True, description="Bắt buộc client app/web phải có Client API Key")
     anonymous_signup_per_ip_per_day: int = Field(10, ge=0, description="Số tài khoản ẩn danh tối đa mỗi IP được tạo mỗi ngày")
     trust_forwarded_for: bool = Field(False, description="Tin cậy header X-Forwarded-For khi xác định IP client")
+    trusted_proxies: List[str] = Field(
+        default_factory=list,
+        description="CIDR của reverse proxy đáng tin; khi có, X-Forwarded-For chỉ được dùng nếu request đến từ các proxy này",
+    )
+    client_ip_header: str = Field(
+        "",
+        description="Header chứa IP thật do CDN đặt (vd. CF-Connecting-IP); ưu tiên hơn X-Forwarded-For khi request đến từ proxy đáng tin",
+    )
 
 
 class ClientApiKeyConfig(BaseModel):

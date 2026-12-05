@@ -26,6 +26,31 @@ logger = logging.getLogger("VoiceClonerAppServer.VoicesAPI")
 
 router = APIRouter(prefix="/v1/voices", tags=["Voices"])
 
+# Matches the Android validator: a 60 s 48 kHz stereo WAV is about 11 MB.
+MAX_CLONE_UPLOAD_BYTES = 25 * 1024 * 1024
+_UPLOAD_CHUNK_BYTES = 1024 * 1024
+
+
+async def _read_upload_capped(upload: UploadFile, limit: int) -> bytes:
+    """Read an upload, raising 413 as soon as it exceeds `limit` bytes."""
+    too_large = HTTPException(
+        status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+        detail=f"Tệp âm thanh vượt quá dung lượng tối đa {limit // (1024 * 1024)} MB.",
+    )
+    if upload.size is not None and upload.size > limit:
+        raise too_large
+    chunks = []
+    total = 0
+    while True:
+        chunk = await upload.read(_UPLOAD_CHUNK_BYTES)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > limit:
+            raise too_large
+        chunks.append(chunk)
+    return b"".join(chunks)
+
 
 def voice_db_to_profile(voice: Voice) -> VoiceProfileModel:
     """Helper to convert database Voice model to API VoiceProfileModel."""
@@ -210,7 +235,7 @@ async def clone_voice(
     icon_name = "graphic_eq" if gender.lower() == "male" else "record_voice_over"
 
     # 3. Read & save audio content
-    content = await audio_file.read()
+    content = await _read_upload_capped(audio_file, MAX_CLONE_UPLOAD_BYTES)
     if len(content) == 0:
         raise HTTPException(status_code=400, detail="Tệp âm thanh trống.")
 

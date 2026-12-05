@@ -115,7 +115,7 @@ def _clone(api, headers, name="Ref Voice"):
     return res.json()["voice"]["id"]
 
 
-def test_create_speech_ignores_client_ref_audio_path(monkeypatch):
+def test_create_speech_rejects_client_ref_audio_path(monkeypatch):
     from fastapi.testclient import TestClient
     from VoiceClonerAppServer.main import app
     from VoiceClonerAppServer.services import model_dispatcher
@@ -133,8 +133,8 @@ def test_create_speech_ignores_client_ref_audio_path(monkeypatch):
     res = api.post("/v1/audio/speech", headers=headers, json={
         "text": "Xin chào", "voice": "minh_duc", "ref_audio_path": "/etc/passwd.wav",
     })
-    assert res.status_code == 200
-    assert captured["ref_audio_path"] is None
+    assert res.status_code == 400
+    assert captured == {}
 
 
 def test_create_speech_backfills_missing_npz(monkeypatch):
@@ -265,6 +265,7 @@ def test_preview_cache_hit_serves_clone_without_npz(monkeypatch):
         text=sample_text,
         smart_pause=True,
         sample_rate=48000,
+        emotion=85,  # preview default emotion is part of the key
     )
     cache_service.save_cache(cache_key, b"RIFF" + b"\x00" * 120)
     cached_file = cache_service.get_cached_file(cache_key)

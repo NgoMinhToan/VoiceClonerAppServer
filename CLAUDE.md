@@ -30,7 +30,9 @@ From the repository root, use `.\.venv\Scripts\python.exe -m pytest VoiceClonerA
 - `/dashboard` requires a session cookie minted from the management key; the key is never sent to clients.
 - An empty effective management key (`MANAGEMENT_KEY` and `security.management_key` both unset) fails closed (`503`).
 - Voice ownership (IDOR) is checked before cache or in-flight lookups.
-- Cache key: `sha256(voice_id:normalized_text:smart_pause:48000hz)`; never add speed or pitch.
+- Cache key: `sha256(voice_id:normalized_text:smart_pause:e{emotion}:48000hz)`; never add speed or pitch, and always send workers speed 1.0 / pitch 0 (the player applies them).
+- Speech requests never accept a client-supplied speaker reference (`ref_npz_base64`/`ref_npz_path`/`ref_audio_path` → 400).
+- `JWT_SECRET_KEY` is mandatory; startup fails closed on the default. Google sign-in fails closed without `GOOGLE_CLIENT_ID`.
 - Standard cache hits are quota-exempt; unbilled cache claims deduct quota and promote atomically.
 - Only 5xx and network errors strike the circuit breaker; 4xx is an input error and is not retried.
 - Health probes never mutate breaker counters.

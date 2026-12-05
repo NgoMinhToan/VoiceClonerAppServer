@@ -50,6 +50,9 @@ services:
       MANAGEMENT_KEY: ${MANAGEMENT_KEY:-}
       DASHBOARD_COOKIE_SECURE: ${DASHBOARD_COOKIE_SECURE:-false}
       GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      # Required: the gateway refuses to start without a 32+ character key.
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:-}
+      ALLOW_INSECURE_JWT_SECRET: ${ALLOW_INSECURE_JWT_SECRET:-}
     ports:
       - "8000:8000"
     volumes:

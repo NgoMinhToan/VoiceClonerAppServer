@@ -31,8 +31,9 @@ from VoiceClonerAppServer.api.tokens import router as tokens_router
 from VoiceClonerAppServer.api.voices import router as voices_router
 from VoiceClonerAppServer.core.database import init_db
 from VoiceClonerAppServer.core.redis_client import redis_client
-from VoiceClonerAppServer.core.security import has_valid_dashboard_session
+from VoiceClonerAppServer.core.security import ensure_secure_jwt_secret, has_valid_dashboard_session
 from VoiceClonerAppServer.core.settings_manager import settings_manager
+from VoiceClonerAppServer.services.cache_service import cache_service
 from VoiceClonerAppServer.services.model_dispatcher import model_dispatcher
 from VoiceClonerAppServer.services.voice_service import voice_service
 
@@ -42,8 +43,9 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(na
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    ensure_secure_jwt_secret()
     settings = settings_manager.get_settings()
-    if not settings.security.management_key:
+    if not settings_manager.get_effective_management_key():
         logger.warning(
             "Management key is not configured; the dashboard is locked. "
             "Set MANAGEMENT_KEY or security.management_key."
@@ -81,7 +83,13 @@ async def lifespan(app: FastAPI):
     # and re-discover capabilities when a node comes back.
     await model_dispatcher.start_health_monitor(on_recovery=voice_service.discover_all_workers)
 
+    # Enforce audio_cache.ttl_days / max_size_mb so the cache cannot fill the disk.
+    cache_cleaner = asyncio.create_task(
+        cache_service.run_periodic_cleanup(lambda: settings_manager.get_settings().audio_cache)
+    )
+
     yield
+    cache_cleaner.cancel()
     print("\n[VoiceClonerAppServer draining connections and shutting down...]\n")
     logger.info("Draining connections and shutting down VoiceClonerAppServer...")
     await model_dispatcher.stop_health_monitor()

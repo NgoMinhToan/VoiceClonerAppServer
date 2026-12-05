@@ -201,9 +201,10 @@ class SynthesisRequest(BaseModel):
 class PreviewSpeechRequest(BaseModel):
     voice_id: str
     text: Optional[str] = None
-    speed: Optional[float] = 1.0
-    pitch: Optional[int] = 0
-    emotion: Optional[int] = 85
+    # Speed and pitch are accepted for compatibility but applied by the player.
+    speed: Optional[float] = Field(default=1.0, ge=0.5, le=2.0)
+    pitch: Optional[int] = Field(default=0, ge=-12, le=12)
+    emotion: Optional[int] = Field(default=85, ge=0, le=100)
 
 
 # ---------------------------------------------------------------------------

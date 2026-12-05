@@ -69,14 +69,14 @@ Dynamic configuration lives in `config/settings.json` and is hot-reloaded:
 | Section | Fields |
 | :--- | :--- |
 | `server` | `host`, `port` |
-| `security` | `management_key` (file fallback for `MANAGEMENT_KEY`), `require_client_api_key` |
+| `security` | `management_key` (file fallback for `MANAGEMENT_KEY`), `require_client_api_key`, `anonymous_signup_per_ip_per_day`, `trust_forwarded_for`, `trusted_proxies` (CIDRs; when set, `X-Forwarded-For` is honored only from these peers and trusted hops are skipped), `client_ip_header` (e.g. `CF-Connecting-IP` behind Cloudflare; preferred over `X-Forwarded-For` when the request comes through a trusted proxy) |
 | `client_api_keys[]` | `id`, `name`, `key`, `is_active`, `daily_char_limit` |
 | `model_workers[]` | `id`, `url`, `api_key`, `max_concurrent` (1–64), `is_active` |
 | `default_user_limits` | `max_cloned_slots`, `daily_tts_char_limit`, `rate_limit_requests_per_minute`, `max_speech_char_limit`, `max_preview_char_limit`, `max_concurrent_tts`, `max_queue_waiters` |
 | `default_anonymous_limits` | Same fields for anonymous install accounts; `max_cloned_slots` defaults to `0` |
 | `ad_rewards` | `enabled`, `chars_per_ad`, `max_ads_per_user_per_day`, `rewarded_ad_unit_id`, `allowed_ad_unit_ids`, `ssv_verifier_url` |
 | `concurrency` | Fallback defaults for the same user-limit fields |
-| `audio_cache` | `max_size_mb`, `ttl_days`, `clean_interval_sec` |
+| `audio_cache` | `max_size_mb`, `ttl_days`, `clean_interval_sec` — a background task evicts entries unused for `ttl_days` (cache hits refresh recency), then least-recently-used entries over `max_size_mb`, every `clean_interval_sec` |
 
 Environment variables cover infrastructure and deployment only:
 
@@ -87,10 +87,13 @@ Environment variables cover infrastructure and deployment only:
 | `CONFIG_PATH` | `/app/VoiceClonerAppServer/config/settings.json` | Settings file |
 | `MANAGEMENT_KEY` | empty | Dashboard/management key; overrides `security.management_key` and is never written to disk |
 | `DASHBOARD_COOKIE_SECURE` | `false` | Set to `true` behind HTTPS so the session cookie is `Secure` |
-| `JWT_SECRET_KEY` | dev value | Token signing key — replace in production |
+| `JWT_SECRET_KEY` | **required** | Token signing key (at least 32 characters). The gateway refuses to start when it is unset, shorter, or the public development default |
+| `ALLOW_INSECURE_JWT_SECRET` | empty | Set to `1` only for local development to start with the development default key |
 | `ACCESS_TOKEN_EXPIRE_MINUTES` | `15` | Access token lifetime |
 | `REFRESH_TOKEN_EXPIRE_DAYS` | `7` | Refresh token lifetime |
-| `GOOGLE_CLIENT_ID` | empty | Google sign-in audience |
+| `GOOGLE_CLIENT_ID` | empty | Accepted Google ID token audiences (comma-separated). Google sign-in is rejected while it is empty; tokens also need `email_verified` |
+| `LOGIN_FAILURE_LIMIT` | `10` | Failed password logins per account before `POST /v1/auth/login` returns `429` |
+| `LOGIN_FAILURE_WINDOW_SECONDS` | `900` | Window for the failed-login counter |
 | `BUSINESS_TIMEZONE` | `Asia/Ho_Chi_Minh` | Daily quota reset timezone |
 | `WORKER_HEALTH_INTERVAL_SEC` | `15` | Background health probe interval |
 | `WORKER_HEALTH_TIMEOUT_SEC` | `3` | Health probe timeout |
@@ -177,7 +180,9 @@ Environment variables cover infrastructure and deployment only:
 5. Cache miss → quota deduction, rate limit, per-user limiter, capability-aware worker selection.
 6. Client disconnect → shielded worker completion, quota rollback, unbilled file; abandoned waiters return 499.
 
-Cache key: `sha256(voice_id + ":" + normalized_text + ":" + smart_pause + ":48000hz")`.
+Cache key: `sha256(voice_id + ":" + normalized_text + ":" + smart_pause + ":e" + emotion + ":48000hz")`. Speed and pitch are applied by the client player: the gateway always asks workers for speed `1.0` and pitch `0`, so one recording serves every playback setting. `ref_npz_base64`, `ref_npz_path`, and `ref_audio_path` in a speech request are rejected with `400`; cloned voices are referenced by `voice_id` only.
+
+Clone uploads are capped at 25 MB (`413`).
 
 Timeouts: worker read 300 s (connect 10 s), queue wait 120 s, Android read 120 s.
 
