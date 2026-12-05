@@ -20,7 +20,8 @@ from VoiceClonerAppServer.main import app
 from VoiceClonerAppServer.services import model_dispatcher
 from VoiceClonerAppServer.services.cache_service import CacheService, cache_service
 
-API_HEADERS = {"X-API-Key": "vc_live_a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6"}
+# Use whichever active client key the test settings define instead of repeating it here.
+API_HEADERS = {"X-API-Key": next(k.key for k in settings_manager.get_settings().client_api_keys if k.is_active)}
 WAV = b"RIFF" + b"\x00" * 40 + b"neutralRecording48k" * 4
 
 
