@@ -330,3 +330,32 @@ def test_cache_hit_refreshes_recency(tmp_path):
     cache.get_cached_file("k")
 
     assert p.stat().st_mtime > past + 86400
+
+
+def _request_with(peer: str, headers: dict) -> Request:
+    return Request({
+        "type": "http", "method": "GET", "path": "/",
+        "headers": [(k.lower().encode(), v.encode()) for k, v in headers.items()],
+        "client": (peer, 1234),
+    })
+
+
+def test_cdn_client_ip_header_wins_from_trusted_proxy(monkeypatch):
+    _security(monkeypatch, trust_forwarded_for=True, trusted_proxies=["172.16.0.0/12"],
+              client_ip_header="CF-Connecting-IP")
+    req = _request_with("172.18.0.5", {"CF-Connecting-IP": "198.51.100.7", "X-Forwarded-For": "198.51.100.7, 104.21.24.115"})
+    assert security.resolve_client_ip(req) == "198.51.100.7"
+
+
+def test_cdn_client_ip_header_ignored_from_untrusted_peer(monkeypatch):
+    _security(monkeypatch, trust_forwarded_for=True, trusted_proxies=["172.16.0.0/12"],
+              client_ip_header="CF-Connecting-IP")
+    req = _request_with("203.0.113.50", {"CF-Connecting-IP": "1.2.3.4"})
+    assert security.resolve_client_ip(req) == "203.0.113.50"
+
+
+def test_invalid_cdn_header_falls_back_to_forwarded_for(monkeypatch):
+    _security(monkeypatch, trust_forwarded_for=True, trusted_proxies=["172.16.0.0/12"],
+              client_ip_header="CF-Connecting-IP")
+    req = _request_with("172.18.0.5", {"CF-Connecting-IP": "not-an-ip", "X-Forwarded-For": "198.51.100.9"})
+    assert security.resolve_client_ip(req) == "198.51.100.9"

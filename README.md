@@ -69,7 +69,7 @@ Dynamic configuration lives in `config/settings.json` and is hot-reloaded:
 | Section | Fields |
 | :--- | :--- |
 | `server` | `host`, `port` |
-| `security` | `management_key` (file fallback for `MANAGEMENT_KEY`), `require_client_api_key`, `anonymous_signup_per_ip_per_day`, `trust_forwarded_for`, `trusted_proxies` (CIDRs; when set, `X-Forwarded-For` is honored only from these peers and trusted hops are skipped) |
+| `security` | `management_key` (file fallback for `MANAGEMENT_KEY`), `require_client_api_key`, `anonymous_signup_per_ip_per_day`, `trust_forwarded_for`, `trusted_proxies` (CIDRs; when set, `X-Forwarded-For` is honored only from these peers and trusted hops are skipped), `client_ip_header` (e.g. `CF-Connecting-IP` behind Cloudflare; preferred over `X-Forwarded-For` when the request comes through a trusted proxy) |
 | `client_api_keys[]` | `id`, `name`, `key`, `is_active`, `daily_char_limit` |
 | `model_workers[]` | `id`, `url`, `api_key`, `max_concurrent` (1–64), `is_active` |
 | `default_user_limits` | `max_cloned_slots`, `daily_tts_char_limit`, `rate_limit_requests_per_minute`, `max_speech_char_limit`, `max_preview_char_limit`, `max_concurrent_tts`, `max_queue_waiters` |

@@ -161,6 +161,15 @@ def resolve_client_ip(request: Request) -> str:
     trusted = security.trusted_proxies
     if trusted and not _ip_in_networks(peer, trusted):
         return peer
+    # A CDN header such as CF-Connecting-IP names the client directly; it is
+    # only reachable here through a trusted proxy (checked above).
+    header_name = (security.client_ip_header or "").strip()
+    if header_name:
+        candidate = (request.headers.get(header_name) or "").strip()
+        try:
+            return str(ipaddress.ip_address(candidate))
+        except ValueError:
+            pass
     forwarded_for = request.headers.get("x-forwarded-for")
     if not forwarded_for:
         return peer

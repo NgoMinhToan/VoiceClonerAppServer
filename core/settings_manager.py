@@ -36,6 +36,10 @@ class SecurityConfig(BaseModel):
         default_factory=list,
         description="CIDR của reverse proxy đáng tin; khi có, X-Forwarded-For chỉ được dùng nếu request đến từ các proxy này",
     )
+    client_ip_header: str = Field(
+        "",
+        description="Header chứa IP thật do CDN đặt (vd. CF-Connecting-IP); ưu tiên hơn X-Forwarded-For khi request đến từ proxy đáng tin",
+    )
 
 
 class ClientApiKeyConfig(BaseModel):
