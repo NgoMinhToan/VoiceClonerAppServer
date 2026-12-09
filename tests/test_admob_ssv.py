@@ -528,16 +528,22 @@ def test_ssv_verification_test_callback_without_user_id_returns_ok(monkeypatch):
 
 
 def test_ssv_callback_rejected_when_disabled(monkeypatch):
+    # Validly signed against a local key so the test reaches the "disabled"
+    # branch without fetching Google's verifier keys over the network.
+    private_key, public_pem = _keypair()
+
+    async def fake_fetch(url, force_refresh=False):
+        return {"1": public_pem}
+
+    monkeypatch.setattr(admob_ssv, "fetch_verifier_keys", fake_fetch)
     _patch_ads(monkeypatch, enabled=False)
 
     params = {
         "ad_unit": "unit-1",
         "transaction_id": f"tx-{uuid.uuid4().hex}",
         "user_id": str(uuid.uuid4()),
-        "signature": "irrelevant",
-        "key_id": "1",
     }
-    res = client.get(f"/ads/ssv?{urlencode(params)}")
+    res = client.get(f"/ads/ssv?{_signed_url(private_key, params)}")
 
     assert res.status_code == 403
 

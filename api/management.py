@@ -1,10 +1,16 @@
 import asyncio
+import csv
+import io
 import logging
-from datetime import datetime, timezone
+import json
+import platform
+import time
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Union
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi.responses import Response
 from pydantic import BaseModel, Field
-from sqlalchemy import delete, desc, func, select
+from sqlalchemy import and_, delete, desc, func, or_, select, text
 
 from VoiceClonerAppServer.core.settings_manager import (
     AppSettings,
@@ -13,10 +19,16 @@ from VoiceClonerAppServer.core.settings_manager import (
     settings_manager,
 )
 from VoiceClonerAppServer.core.database import AsyncSessionLocal
-from VoiceClonerAppServer.core.redis_client import get_daily_usage
-from VoiceClonerAppServer.core.security import verify_management_key
+from VoiceClonerAppServer.core.redis_client import get_daily_usage, redis_client
+from VoiceClonerAppServer.core.security import (
+    dashboard_allowed_origins,
+    decode_management_access_token,
+    verify_management_key,
+)
+from VoiceClonerAppServer.core.version import GATEWAY_VERSION
 from VoiceClonerAppServer.models.db_models import (
     AnonymousDailyUsage,
+    ApiUsageLog,
     AnonymousUser,
     DailyUsage,
     User,
@@ -49,6 +61,18 @@ class UpdateSettingsRequest(BaseModel):
     concurrency: Optional[Dict[str, Any]] = None
     audio_cache: Optional[Dict[str, Any]] = None
     model_workers: Optional[List[Dict[str, Any]]] = None
+
+
+class UpdateWorkerRequest(BaseModel):
+    url: Optional[str] = Field(None, min_length=1)
+    api_key: Optional[str] = None
+    max_concurrent: Optional[int] = Field(None, ge=1, le=64)
+    is_active: Optional[bool] = None
+
+
+class UpdateClientKeyRequest(BaseModel):
+    name: Optional[str] = Field(None, min_length=1, max_length=100)
+    daily_char_limit: Optional[int] = Field(None, ge=1000)
 
 
 class TestWorkerRequest(BaseModel):
@@ -552,3 +576,272 @@ async def delete_anonymous_user(user_id: str):
         await session.delete(user)
         await session.commit()
         return {"status": "success", "message": f"Anonymous user {user_id} deleted"}
+
+
+# ── STANDALONE DASHBOARD ENDPOINTS ──
+
+_STARTED_AT = time.time()
+
+EVENT_STATUS_FILTERS = {"success", "cache_hit", "client_error", "server_error"}
+EVENT_EXPORT_LIMIT = 10_000
+
+
+@router.get("/whoami")
+async def whoami(request: Request):
+    """Confirm the caller's management credentials and describe the server."""
+    authorization = request.headers.get("authorization", "")
+    expires_at = None
+    if authorization.lower().startswith("bearer "):
+        payload = decode_management_access_token(
+            authorization[7:].strip(), settings_manager.get_effective_management_key()
+        )
+        if payload and payload.get("exp"):
+            expires_at = datetime.fromtimestamp(payload["exp"], tz=timezone.utc).isoformat()
+    return {
+        "authenticated": True,
+        "server_version": GATEWAY_VERSION,
+        "token_expires_at": expires_at,
+    }
+
+
+@router.get("/system/info")
+async def system_info():
+    """Runtime diagnostics for the dashboard's system page."""
+    database_ok = True
+    try:
+        async with AsyncSessionLocal() as session:
+            await session.execute(text("SELECT 1"))
+    except Exception:
+        database_ok = False
+
+    redis_backend = await redis_client.get_client()
+    redis_ok = redis_backend is not redis_client._fallback
+
+    settings = settings_manager.get_settings()
+    settings_mtime = None
+    try:
+        settings_mtime = datetime.fromtimestamp(
+            settings_manager._path.stat().st_mtime, tz=timezone.utc
+        ).isoformat()
+    except OSError:
+        pass
+
+    return {
+        "server_version": GATEWAY_VERSION,
+        "python_version": platform.python_version(),
+        "uptime_seconds": int(time.time() - _STARTED_AT),
+        "database": {"ok": database_ok},
+        "redis": {"ok": redis_ok, "fallback": "in-memory" if not redis_ok else None},
+        "settings_hot_reload": {"enabled": True, "last_modified_at": settings_mtime},
+        "management_key_source": settings_manager.management_key_source,
+        "require_client_api_key": settings.security.require_client_api_key,
+        "dashboard_origins": dashboard_allowed_origins(),
+    }
+
+
+def _event_filters(
+    worker: Optional[str],
+    key_name: Optional[str],
+    status_filter: Optional[str],
+    q: Optional[str],
+    hours: Optional[int],
+):
+    conditions = []
+    if worker:
+        conditions.append(ApiUsageLog.model_worker_id == worker)
+    if key_name:
+        conditions.append(ApiUsageLog.client_key_name == key_name)
+    if hours:
+        since = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(hours=hours)
+        conditions.append(ApiUsageLog.timestamp >= since)
+    if status_filter == "cache_hit":
+        conditions.append(ApiUsageLog.model_worker_id == "cache-hit")
+    elif status_filter == "success":
+        conditions.append(and_(ApiUsageLog.status_code < 400, or_(
+            ApiUsageLog.model_worker_id.is_(None), ApiUsageLog.model_worker_id != "cache-hit"
+        )))
+    elif status_filter == "client_error":
+        conditions.append(and_(ApiUsageLog.status_code >= 400, ApiUsageLog.status_code < 500))
+    elif status_filter == "server_error":
+        conditions.append(ApiUsageLog.status_code >= 500)
+    if q:
+        term = q.strip()
+        if term.isdigit():
+            conditions.append(or_(ApiUsageLog.id == int(term), ApiUsageLog.endpoint.contains(term)))
+        else:
+            conditions.append(ApiUsageLog.endpoint.contains(term))
+    return conditions
+
+
+def _serialize_event(row: ApiUsageLog) -> Dict[str, Any]:
+    cache_hit = row.model_worker_id == "cache-hit"
+    timestamp = row.timestamp
+    if timestamp.tzinfo is None:
+        timestamp = timestamp.replace(tzinfo=timezone.utc)
+    return {
+        "id": row.id,
+        "timestamp": timestamp.isoformat(),
+        "client_key_id": row.client_key_id,
+        "client_key_name": row.client_key_name,
+        "endpoint": row.endpoint,
+        "worker_id": None if cache_hit else row.model_worker_id,
+        "cache_hit": cache_hit,
+        "status_code": row.status_code,
+        "char_count": row.char_count,
+        "latency_ms": round(row.latency_ms, 2),
+    }
+
+
+def _validate_status_filter(status_filter: Optional[str]) -> Optional[str]:
+    if status_filter and status_filter not in EVENT_STATUS_FILTERS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"status must be one of: {', '.join(sorted(EVENT_STATUS_FILTERS))}",
+        )
+    return status_filter
+
+
+@router.get("/events")
+async def list_events(
+    worker: Optional[str] = Query(None),
+    key_name: Optional[str] = Query(None),
+    status_filter: Optional[str] = Query(None, alias="status"),
+    q: Optional[str] = Query(None, max_length=200),
+    hours: Optional[int] = Query(None, ge=1, le=24 * 90),
+    limit: int = Query(25, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+):
+    """Request log with server-side filters and offset pagination, newest first."""
+    conditions = _event_filters(worker, key_name, _validate_status_filter(status_filter), q, hours)
+    async with AsyncSessionLocal() as session:
+        total = (await session.execute(
+            select(func.count(ApiUsageLog.id)).where(*conditions)
+        )).scalar_one()
+        rows = (await session.execute(
+            select(ApiUsageLog).where(*conditions).order_by(desc(ApiUsageLog.id))
+            .offset(offset).limit(limit)
+        )).scalars().all()
+    return {
+        "items": [_serialize_event(r) for r in rows],
+        "total": int(total),
+        "limit": limit,
+        "offset": offset,
+    }
+
+
+@router.get("/events/export")
+async def export_events(
+    format: str = Query("csv", pattern="^(csv|json)$"),
+    worker: Optional[str] = Query(None),
+    key_name: Optional[str] = Query(None),
+    status_filter: Optional[str] = Query(None, alias="status"),
+    q: Optional[str] = Query(None, max_length=200),
+    hours: Optional[int] = Query(None, ge=1, le=24 * 90),
+):
+    """Download the filtered request log (at most 10,000 newest rows)."""
+    conditions = _event_filters(worker, key_name, _validate_status_filter(status_filter), q, hours)
+    async with AsyncSessionLocal() as session:
+        rows = (await session.execute(
+            select(ApiUsageLog).where(*conditions).order_by(desc(ApiUsageLog.id))
+            .limit(EVENT_EXPORT_LIMIT)
+        )).scalars().all()
+    items = [_serialize_event(r) for r in rows]
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    if format == "json":
+        return Response(
+            content=json.dumps(items, ensure_ascii=False, indent=2),
+            media_type="application/json",
+            headers={"Content-Disposition": f'attachment; filename="request-events-{stamp}.json"'},
+        )
+    buffer = io.StringIO()
+    fields = ["id", "timestamp", "client_key_id", "client_key_name", "endpoint",
+              "worker_id", "cache_hit", "status_code", "char_count", "latency_ms"]
+    writer = csv.DictWriter(buffer, fieldnames=fields)
+    writer.writeheader()
+    writer.writerows(items)
+    return Response(
+        content=buffer.getvalue(),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="request-events-{stamp}.csv"'},
+    )
+
+
+@router.get("/cache/stats")
+async def cache_stats():
+    """Size and file count of the audio cache directory."""
+    def _scan():
+        files = 0
+        total = 0
+        oldest = None
+        if cache_service.cache_dir.exists():
+            for item in cache_service.cache_dir.glob("*.wav"):
+                try:
+                    st = item.stat()
+                except OSError:
+                    continue
+                files += 1
+                total += st.st_size
+                oldest = st.st_mtime if oldest is None else min(oldest, st.st_mtime)
+        return files, total, oldest
+
+    files, total, oldest = await asyncio.to_thread(_scan)
+    config = settings_manager.get_settings().audio_cache
+    return {
+        "files": files,
+        "size_bytes": total,
+        "max_size_bytes": config.max_size_mb * 1024 * 1024,
+        "oldest_entry_at": datetime.fromtimestamp(oldest, tz=timezone.utc).isoformat() if oldest else None,
+    }
+
+
+@router.patch("/workers/{worker_id}")
+async def update_worker(worker_id: str, payload: UpdateWorkerRequest):
+    """Edit a worker in place. Omitted fields keep their value; an empty api_key clears it."""
+    settings = settings_manager.get_settings()
+    workers = [w.model_dump() for w in settings.model_workers]
+    target = next((w for w in workers if w["id"] == worker_id), None)
+    if target is None:
+        raise HTTPException(status_code=404, detail="Worker not found")
+    if payload.url is not None:
+        clean_url = payload.url.strip().rstrip("/")
+        if not (clean_url.startswith("http://") or clean_url.startswith("https://")):
+            raise HTTPException(status_code=400, detail="Worker URL must start with http:// or https://")
+        target["url"] = clean_url
+    if payload.api_key is not None:
+        target["api_key"] = payload.api_key.strip()
+    if payload.max_concurrent is not None:
+        target["max_concurrent"] = payload.max_concurrent
+    if payload.is_active is not None:
+        target["is_active"] = payload.is_active
+    settings_manager.update_settings({"model_workers": workers})
+    return {"status": "success", "worker_id": worker_id}
+
+
+@router.patch("/keys/{key_id}")
+async def update_client_key(key_id: str, payload: UpdateClientKeyRequest):
+    """Rename a client key or change its daily character limit."""
+    settings = settings_manager.get_settings()
+    keys = [k.model_dump() for k in settings.client_api_keys]
+    target = next((k for k in keys if k["id"] == key_id), None)
+    if target is None:
+        raise HTTPException(status_code=404, detail="API Key not found")
+    if payload.name is not None:
+        target["name"] = payload.name.strip()
+    if payload.daily_char_limit is not None:
+        target["daily_char_limit"] = payload.daily_char_limit
+    settings_manager.update_settings({"client_api_keys": keys})
+    return next(k for k in settings_manager.get_settings().client_api_keys if k.id == key_id).model_dump()
+
+
+@router.get("/keys/usage")
+async def client_key_usage():
+    """Characters each client key used today (UTC), keyed by key id."""
+    today = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0, tzinfo=None)
+    async with AsyncSessionLocal() as session:
+        rows = (await session.execute(
+            select(ApiUsageLog.client_key_id, func.coalesce(func.sum(ApiUsageLog.char_count), 0),
+                   func.count(ApiUsageLog.id))
+            .where(ApiUsageLog.timestamp >= today)
+            .group_by(ApiUsageLog.client_key_id)
+        )).all()
+    return {key_id: {"chars_today": int(chars), "requests_today": int(count)} for key_id, chars, count in rows}

@@ -2,6 +2,7 @@ import asyncio
 import logging
 import os
 import sys
+from urllib.parse import urlsplit
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -25,14 +26,20 @@ from VoiceClonerAppServer.api.ads import router as ads_router
 from VoiceClonerAppServer.api.auth import router as auth_router
 from VoiceClonerAppServer.api.dashboard import router as dashboard_router
 from VoiceClonerAppServer.api.management import router as management_router
+from VoiceClonerAppServer.api.management_session import router as management_session_router
 from VoiceClonerAppServer.api.speech import router as speech_router
 from VoiceClonerAppServer.api.system import get_local_ip, router as system_router
 from VoiceClonerAppServer.api.tokens import router as tokens_router
 from VoiceClonerAppServer.api.voices import router as voices_router
 from VoiceClonerAppServer.core.database import init_db
 from VoiceClonerAppServer.core.redis_client import redis_client
-from VoiceClonerAppServer.core.security import ensure_secure_jwt_secret, has_valid_dashboard_session
+from VoiceClonerAppServer.core.security import (
+    dashboard_allowed_origins,
+    ensure_secure_jwt_secret,
+    has_valid_dashboard_session,
+)
 from VoiceClonerAppServer.core.settings_manager import settings_manager
+from VoiceClonerAppServer.core.version import GATEWAY_VERSION
 from VoiceClonerAppServer.services.cache_service import cache_service
 from VoiceClonerAppServer.services.model_dispatcher import model_dispatcher
 from VoiceClonerAppServer.services.voice_service import voice_service
@@ -100,7 +107,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="VoiceClonerAppServer",
     description="API Gateway, Reverse Proxy & AI Voice Management Console",
-    version="1.0.0",
+    version=GATEWAY_VERSION,
     lifespan=lifespan,
 )
 
@@ -171,6 +178,28 @@ class ApiKeyValidationMiddleware(BaseHTTPMiddleware):
         return await call_next(request)
 
 
+class DashboardOriginMiddleware(BaseHTTPMiddleware):
+    """Restrict browser access to management endpoints to DASHBOARD_ORIGINS.
+
+    Only applies when DASHBOARD_ORIGINS is set and the request carries an
+    Origin header (i.e. comes from a browser). Requests from the gateway's own
+    origin (the legacy built-in dashboard) and non-browser clients pass.
+    """
+    async def dispatch(self, request: Request, call_next):
+        path = request.url.path
+        origin = (request.headers.get("origin") or "").rstrip("/")
+        if origin and (path.startswith("/v1/management") or path.startswith("/v1/dashboard")):
+            allowed = dashboard_allowed_origins()
+            if allowed and origin not in allowed:
+                own_host = request.headers.get("host", "")
+                if urlsplit(origin).netloc != own_host:
+                    return JSONResponse(
+                        status_code=403,
+                        content={"detail": "Origin is not allowed to call the management API"},
+                    )
+        return await call_next(request)
+
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -182,6 +211,7 @@ app.add_middleware(
 # Add PrivateNetworkAccessMiddleware after CORSMiddleware so it wraps outer
 app.add_middleware(PrivateNetworkAccessMiddleware)
 app.add_middleware(ApiKeyValidationMiddleware)
+app.add_middleware(DashboardOriginMiddleware)
 
 
 # Static files directory
@@ -196,6 +226,7 @@ app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 app.include_router(ads_router)
 app.include_router(auth_router)
 app.include_router(dashboard_router)
+app.include_router(management_session_router)
 app.include_router(management_router)
 app.include_router(speech_router)
 app.include_router(tokens_router)

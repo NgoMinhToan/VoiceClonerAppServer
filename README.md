@@ -40,7 +40,8 @@ VoiceClonerAppServer ── dynamic voice discovery ──► workers
 | Tier | Header | Used by |
 | :--- | :--- | :--- |
 | Management key | `X-Management-Key` | `/v1/management/*` |
-| Dashboard session | `vc_dashboard_session` cookie | `/dashboard` and `/v1/management/*` calls made by the console |
+| Management token | `Authorization: Bearer <token>` from `POST /v1/management/session` | `/v1/management/*` from the standalone dashboard ([VoiceClonerDashboard](https://github.com/NgoMinhToan/VoiceClonerDashboard)) |
+| Dashboard session | `vc_dashboard_session` cookie | `/dashboard` and `/v1/management/*` calls made by the legacy built-in console |
 | Client API key | `X-API-Key: vc_live_...` | All `/v1/*` client routes |
 | User token | `Authorization: Bearer <JWT>` | Speech, preview, clone, profile |
 | Worker key | `X-API-Key: vtts_worker_...` | Gateway → worker calls |
@@ -59,6 +60,18 @@ The console is not public: `/dashboard` redirects to `/dashboard/login` unless t
 - If the effective key is empty the dashboard fails closed: unkeyed login (`POST /v1/dashboard/session`) returns `503`, `GET /v1/dashboard/session` reports `401` (unauthenticated), and `/dashboard` keeps redirecting to the login page. Any non-blank configured value is used verbatim; the server has no notion of old or new keys.
 - Login attempts are rate limited per client IP: 10 failed attempts per 5 minutes, then `429`.
 - The console cannot change the key. When the key comes from `config/settings.json`, an operator can rotate it with `PUT /v1/management/settings` authenticated by `X-Management-Key`. When it comes from `MANAGEMENT_KEY`, update the environment variable and restart the gateway (existing sessions become invalid because the cookie is signed with the key).
+
+### Standalone dashboard authentication
+
+The management console is moving to its own repository, [VoiceClonerDashboard](https://github.com/NgoMinhToan/VoiceClonerDashboard), which talks to the gateway only through `/v1/management/*`.
+
+- `POST /v1/management/session` with `{"key": "<management key>"}` returns `{access_token, token_type: "bearer", expires_in, expires_at, server_version}`. The token lives 12 hours. No cookie is set.
+- Send it as `Authorization: Bearer <token>` on every management call. It needs no `X-Dashboard-Request` header because it is never sent automatically by the browser.
+- Tokens are signed with a key derived from `JWT_SECRET_KEY` and the management key, so changing the management key revokes every token. User JWTs and cookie session tokens are rejected as bearer tokens.
+- Failed logins share the dashboard rate limit (10 per 5 minutes per IP). A `401` reports `detail.attempts_left`.
+- Set `DASHBOARD_ORIGINS` to a comma-separated list of origins (for example `https://dashboard.minhtoan.dev,http://localhost:5173`) to reject browser calls to `/v1/management/*` and `/v1/dashboard/*` from any other origin with `403`. Requests without an `Origin` header (scripts, CLI) and requests from the gateway's own origin (the legacy console) are unaffected. When unset, no origin check applies.
+
+The built-in `/dashboard` keeps working until the standalone dashboard replaces it.
 
 Migration note: a config file that still holds the historical default `vc_admin_secret_key_123` is accepted verbatim, like any other value. Because that string is public in the repository history, replace it with a newly generated key for any reachable deployment. Browsers may still hold the obsolete `vc_management_key` `localStorage` entry; clearing it is safe — the key is never handled by the console anymore.
 
@@ -87,6 +100,7 @@ Environment variables cover infrastructure and deployment only:
 | `CONFIG_PATH` | `/app/VoiceClonerAppServer/config/settings.json` | Settings file |
 | `MANAGEMENT_KEY` | empty | Dashboard/management key; overrides `security.management_key` and is never written to disk |
 | `DASHBOARD_COOKIE_SECURE` | `false` | Set to `true` behind HTTPS so the session cookie is `Secure` |
+| `DASHBOARD_ORIGINS` | empty | Comma-separated browser origins allowed to call the management API (standalone dashboard). Empty disables the check |
 | `JWT_SECRET_KEY` | **required** | Token signing key (at least 32 characters). The gateway refuses to start when it is unset, shorter, or the public development default |
 | `ALLOW_INSECURE_JWT_SECRET` | empty | Set to `1` only for local development to start with the development default key |
 | `ACCESS_TOKEN_EXPIRE_MINUTES` | `15` | Access token lifetime |
@@ -153,19 +167,28 @@ Environment variables cover infrastructure and deployment only:
 | `POST` | `/v1/dashboard/session` | Exchange the management key for an HttpOnly session cookie |
 | `GET`, `DELETE` | `/v1/dashboard/session` | Report or clear the current dashboard session |
 
-### Management — `/v1/management` (management key or dashboard session)
+### Management — `/v1/management` (management key, bearer token or dashboard session)
 
 | Method | Path | Purpose |
 | :--- | :--- | :--- |
+| `POST` | `/session` | Exchange the management key for a 12-hour bearer token (no credentials needed) |
+| `GET` | `/whoami` | Confirm credentials; returns server version and token expiry |
+| `GET` | `/system/info` | Version, uptime, database/Redis status, settings reload time, key source, allowed dashboard origins |
 | `GET`, `PUT` | `/settings` | Read/update settings with hot reload |
 | `GET`, `POST` | `/keys` | List/create client keys |
+| `GET` | `/keys/usage` | Characters and requests per client key today (UTC) |
+| `PATCH` | `/keys/{key_id}` | Rename a key or change its daily character limit |
 | `DELETE` | `/keys/{key_id}` | Delete a key |
 | `PATCH` | `/keys/{key_id}/toggle` | Enable/disable a key |
 | `GET`, `POST` | `/workers` | List/create workers |
+| `PATCH` | `/workers/{worker_id}` | Edit URL, secret, max concurrency or active flag |
 | `DELETE` | `/workers/{worker_id}` | Delete a worker |
 | `PATCH` | `/workers/{worker_id}/toggle` | Enable/disable a worker |
 | `POST` | `/workers/test` | Probe an arbitrary worker URL |
+| `GET` | `/cache/stats` | Cache file count, size and oldest entry |
 | `POST` | `/cache/purge` | Delete cached WAV files |
+| `GET` | `/events` | Request log, newest first. Filters: `worker`, `key_name`, `status` (`success`, `cache_hit`, `client_error`, `server_error`), `q` (endpoint text or request id), `hours`; paging: `limit` (≤ 200), `offset` |
+| `GET` | `/events/export` | Same filters, `format=csv\|json`, at most 10,000 rows, as a download |
 | `GET` | `/metrics/summary` | Traffic, cache rate, latency, events |
 | `GET` | `/metrics/analysis` | Analysis-tab datasets |
 | `GET` | `/users` | List users with usage and slots |
