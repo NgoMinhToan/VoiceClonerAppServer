@@ -1,11 +1,11 @@
 import asyncio
 import uuid
-from datetime import datetime, timezone
 
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import func, select
 
+from VoiceClonerAppServer.core.timeutil import business_today
 from VoiceClonerAppServer.core.database import AsyncSessionLocal, init_db
 from VoiceClonerAppServer.core.settings_manager import settings_manager
 from VoiceClonerAppServer.main import app
@@ -54,7 +54,7 @@ def test_list_reports_usage_bonus_and_delete_cascades():
             session.add(
                 AnonymousDailyUsage(
                     user_id=anon_id,
-                    usage_date=datetime.now(timezone.utc).date(),
+                    usage_date=business_today(),
                     tts_characters_used=123,
                 )
             )

@@ -3,27 +3,22 @@ import hashlib
 import logging
 import os
 import time
-from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import redis.asyncio as aioredis
+
+from VoiceClonerAppServer.core.timeutil import BUSINESS_TIMEZONE, business_today  # noqa: F401  (re-exported)
 
 logger = logging.getLogger("VoiceClonerAppServer.Redis")
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
-BUSINESS_TIMEZONE = os.getenv("BUSINESS_TIMEZONE", "Asia/Ho_Chi_Minh")
 RATE_LIMIT_REQUESTS_PER_MINUTE = int(os.getenv("RATE_LIMIT_REQUESTS_PER_MINUTE", "60"))
 DAILY_TTS_CHAR_LIMIT = int(os.getenv("DAILY_TTS_CHAR_LIMIT", "100000"))
 
 
 def get_current_business_date() -> str:
     """Return current date formatted as YYYY-MM-DD in the business timezone."""
-    try:
-        tz = ZoneInfo(BUSINESS_TIMEZONE)
-    except (ZoneInfoNotFoundError, Exception):
-        tz = timezone(timedelta(hours=7))
-    return datetime.now(tz).strftime("%Y-%m-%d")
+    return business_today().isoformat()
 
 
 class InMemoryCache:

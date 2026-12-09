@@ -65,6 +65,8 @@ The gateway serves no console of its own. The management UI is [VoiceClonerDashb
 
 Upgrade note (1.17.0): the built-in `/dashboard`, `/dashboard/login`, `/v1/dashboard/session`, the `vc_dashboard_session` cookie and `DASHBOARD_COOKIE_SECURE` are removed. `GET /` now returns a short JSON description instead of redirecting. A config file that still holds the historical default `vc_admin_secret_key_123` is accepted verbatim; because that string is public in the repository history, replace it with a newly generated key for any reachable deployment.
 
+Timestamps (1.17.1): every timestamp the API returns is ISO 8601 with an explicit UTC offset (`2026-12-09T17:30:00Z`), so clients convert it to the viewer's timezone. `GET /v1/management/metrics/summary` takes `tz_offset_minutes` (JS `getTimezoneOffset()`, e.g. `-420` for UTC+7); calendar ranges and every chart label (`dd/mm`, `HH:MM`) are in that clock. Daily quotas and "today" usage reset at midnight in `BUSINESS_TIMEZONE`.
+
 ## Configuration
 
 Dynamic configuration lives in `config/settings.json` and is hot-reloaded:
@@ -97,7 +99,7 @@ Environment variables cover infrastructure and deployment only:
 | `GOOGLE_CLIENT_ID` | empty | Accepted Google ID token audiences (comma-separated). Google sign-in is rejected while it is empty; tokens also need `email_verified` |
 | `LOGIN_FAILURE_LIMIT` | `10` | Failed password logins per account before `POST /v1/auth/login` returns `429` |
 | `LOGIN_FAILURE_WINDOW_SECONDS` | `900` | Window for the failed-login counter |
-| `BUSINESS_TIMEZONE` | `Asia/Ho_Chi_Minh` | Daily quota reset timezone |
+| `BUSINESS_TIMEZONE` | `Asia/Ho_Chi_Minh` | Day boundary for daily quotas, ad-reward caps, per-day usage rows and "today" counters in the management API |
 | `WORKER_HEALTH_INTERVAL_SEC` | `15` | Background health probe interval |
 | `WORKER_HEALTH_TIMEOUT_SEC` | `3` | Health probe timeout |
 

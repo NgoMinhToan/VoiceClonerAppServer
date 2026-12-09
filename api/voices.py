@@ -1,6 +1,8 @@
 import logging
 import uuid
 from datetime import datetime, timezone
+
+from VoiceClonerAppServer.core.timeutil import iso_utc
 from pathlib import Path
 from typing import Optional
 
@@ -77,7 +79,7 @@ def voice_db_to_profile(voice: Voice) -> VoiceProfileModel:
         is_builtin=bool(voice.is_builtin),
         ref_audio_path=voice.ref_audio_path,
         status=voice.status or "ready",
-        created_at=voice.created_at.isoformat() if voice.created_at else None,
+        created_at=iso_utc(voice.created_at),
     )
 
 

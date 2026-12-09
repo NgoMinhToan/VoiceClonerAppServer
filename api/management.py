@@ -20,6 +20,12 @@ from VoiceClonerAppServer.core.settings_manager import (
 )
 from VoiceClonerAppServer.core.database import AsyncSessionLocal
 from VoiceClonerAppServer.core.redis_client import get_daily_usage, redis_client
+from VoiceClonerAppServer.core.timeutil import (
+    BUSINESS_TIMEZONE,
+    business_day_start_utc,
+    business_today,
+    iso_utc,
+)
 from VoiceClonerAppServer.core.security import (
     dashboard_allowed_origins,
     decode_management_access_token,
@@ -381,7 +387,7 @@ async def get_metrics_analysis(
 @router.get("/users")
 async def list_users():
     """List registered users with clone slots and today's TTS character usage."""
-    today = datetime.now(timezone.utc).date()
+    today = business_today()
     async with AsyncSessionLocal() as session:
         query = select(User).order_by(desc(User.created_at)).limit(100)
         res = await session.execute(query)
@@ -420,7 +426,7 @@ async def list_users():
                 "max_concurrent_tts": getattr(u, "max_concurrent_tts", None) if getattr(u, "max_concurrent_tts", None) is not None else default_limits.max_concurrent_tts,
                 "max_queue_waiters": getattr(u, "max_queue_waiters", None) if getattr(u, "max_queue_waiters", None) is not None else default_limits.max_queue_waiters,
                 "tts_chars_today": chars_today,
-                "created_at": u.created_at.isoformat() if u.created_at else None,
+                "created_at": iso_utc(u.created_at),
             })
         return results
 
@@ -484,7 +490,7 @@ async def delete_user(user_id: str):
 @router.get("/anonymous-users")
 async def list_anonymous_users():
     """List anonymous install accounts with bonus balance and today's TTS usage."""
-    today = datetime.now(timezone.utc).date()
+    today = business_today()
     default_limits = settings_manager.get_settings().default_anonymous_limits
     async with AsyncSessionLocal() as session:
         query = select(AnonymousUser).order_by(desc(AnonymousUser.created_at)).limit(100)
@@ -519,7 +525,7 @@ async def list_anonymous_users():
                 "max_queue_waiters": u.max_queue_waiters if u.max_queue_waiters is not None else default_limits.max_queue_waiters,
                 "bonus_tts_chars": u.bonus_tts_chars,
                 "tts_chars_today": chars_today,
-                "created_at": u.created_at.isoformat() if u.created_at else None,
+                "created_at": iso_utc(u.created_at),
             })
         return results
 
@@ -640,6 +646,7 @@ async def system_info():
         "management_key_source": settings_manager.management_key_source,
         "require_client_api_key": settings.security.require_client_api_key,
         "dashboard_origins": dashboard_allowed_origins(),
+        "business_timezone": BUSINESS_TIMEZONE,
     }
 
 
@@ -679,12 +686,9 @@ def _event_filters(
 
 def _serialize_event(row: ApiUsageLog) -> Dict[str, Any]:
     cache_hit = row.model_worker_id == "cache-hit"
-    timestamp = row.timestamp
-    if timestamp.tzinfo is None:
-        timestamp = timestamp.replace(tzinfo=timezone.utc)
     return {
         "id": row.id,
-        "timestamp": timestamp.isoformat(),
+        "timestamp": iso_utc(row.timestamp),
         "client_key_id": row.client_key_id,
         "client_key_name": row.client_key_name,
         "endpoint": row.endpoint,
@@ -839,8 +843,8 @@ async def update_client_key(key_id: str, payload: UpdateClientKeyRequest):
 
 @router.get("/keys/usage")
 async def client_key_usage():
-    """Characters each client key used today (UTC), keyed by key id."""
-    today = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0, tzinfo=None)
+    """Characters each client key used since midnight in BUSINESS_TIMEZONE, keyed by key id."""
+    today = business_day_start_utc()
     async with AsyncSessionLocal() as session:
         rows = (await session.execute(
             select(ApiUsageLog.client_key_id, func.coalesce(func.sum(ApiUsageLog.char_count), 0),

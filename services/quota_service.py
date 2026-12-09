@@ -2,7 +2,6 @@
 
 import logging
 from dataclasses import dataclass
-from datetime import datetime, timezone
 
 from fastapi import HTTPException, status
 from sqlalchemy import select, update
@@ -13,6 +12,7 @@ from VoiceClonerAppServer.core.accounts import (
     Account,
     account_type_of,
 )
+from VoiceClonerAppServer.core.timeutil import business_today
 from VoiceClonerAppServer.core.redis_client import (
     check_and_increment_daily_quota,
     get_daily_usage,
@@ -171,7 +171,7 @@ async def persist_daily_usage(
     model = _usage_model(account_type_of(account))
 
     try:
-        today = datetime.now(timezone.utc).date()
+        today = business_today()
         usage_res = await db.execute(
             select(model).where(model.user_id == account_id, model.usage_date == today)
         )
