@@ -22,9 +22,9 @@ client = TestClient(app)
 
 @pytest.fixture(autouse=True)
 def _reset_login_attempts():
-    asyncio.run(redis_client.delete("dashboard_login:testclient"))
+    asyncio.run(redis_client.delete("management_login:testclient"))
     yield
-    asyncio.run(redis_client.delete("dashboard_login:testclient"))
+    asyncio.run(redis_client.delete("management_login:testclient"))
 
 
 def _token() -> str:
@@ -86,9 +86,13 @@ def test_user_jwt_is_not_a_management_token():
     assert res.status_code == 401
 
 
-def test_cookie_session_token_is_not_a_bearer_token():
-    cookie_token = security.create_dashboard_session_token(KEY)
-    res = client.get("/v1/management/settings", headers={"Authorization": f"Bearer {cookie_token}"})
+def test_token_of_another_type_is_not_a_bearer_token():
+    from jose import jwt as jose_jwt
+    forged = jose_jwt.encode(
+        {"type": "dashboard", "kv": "x", "exp": 9999999999},
+        security._management_signing_key(KEY), algorithm=security.JWT_ALGORITHM,
+    )
+    res = client.get("/v1/management/settings", headers={"Authorization": f"Bearer {forged}"})
     assert res.status_code == 401
 
 

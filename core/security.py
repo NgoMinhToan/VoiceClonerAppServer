@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
 import bcrypt
-from fastapi import Cookie, Depends, Header, HTTPException, Query, Request, status
+from fastapi import Depends, Header, HTTPException, Query, Request, status
 from fastapi.security import OAuth2PasswordBearer
 from jose import JWTError, jwt
 from passlib.context import CryptContext
@@ -88,39 +88,11 @@ def google_client_ids() -> List[str]:
     """OAuth client ids whose Google ID tokens are accepted (comma-separated env)."""
     return [cid.strip() for cid in GOOGLE_CLIENT_ID.split(",") if cid.strip()]
 
-DASHBOARD_SESSION_COOKIE = "vc_dashboard_session"
-DASHBOARD_SESSION_TTL_SECONDS = 8 * 60 * 60
-
-
-def _dashboard_signing_key(management_key: str) -> bytes:
+def _management_signing_key(management_key: str) -> bytes:
+    """HMAC(JWT_SECRET_KEY, management key): rotating the key revokes every token."""
     return hmac.new(
         JWT_SECRET_KEY.encode("utf-8"), management_key.encode("utf-8"), hashlib.sha256
     ).digest()
-
-
-def create_dashboard_session_token(management_key: str) -> str:
-    now = datetime.now(timezone.utc)
-    payload = {
-        "sub": "dashboard",
-        "type": "dashboard",
-        "kv": hashlib.sha256(management_key.encode("utf-8")).hexdigest()[:16],
-        "iat": int(now.timestamp()),
-        "exp": int((now + timedelta(seconds=DASHBOARD_SESSION_TTL_SECONDS)).timestamp()),
-    }
-    return jwt.encode(payload, _dashboard_signing_key(management_key), algorithm=JWT_ALGORITHM)
-
-
-def verify_dashboard_session_token(token: str, management_key: str) -> bool:
-    if not token or not management_key:
-        return False
-    try:
-        payload = jwt.decode(
-            token, _dashboard_signing_key(management_key), algorithms=[JWT_ALGORITHM]
-        )
-    except JWTError:
-        return False
-    expected = hashlib.sha256(management_key.encode("utf-8")).hexdigest()[:16]
-    return payload.get("type") == "dashboard" and payload.get("kv") == expected
 
 
 MANAGEMENT_ACCESS_TOKEN_TTL_SECONDS = 12 * 60 * 60
@@ -140,7 +112,7 @@ def create_management_access_token(management_key: str) -> str:
         "iat": int(now.timestamp()),
         "exp": int((now + timedelta(seconds=MANAGEMENT_ACCESS_TOKEN_TTL_SECONDS)).timestamp()),
     }
-    return jwt.encode(payload, _dashboard_signing_key(management_key), algorithm=JWT_ALGORITHM)
+    return jwt.encode(payload, _management_signing_key(management_key), algorithm=JWT_ALGORITHM)
 
 
 def decode_management_access_token(token: str, management_key: str) -> Optional[dict]:
@@ -148,7 +120,7 @@ def decode_management_access_token(token: str, management_key: str) -> Optional[
         return None
     try:
         payload = jwt.decode(
-            token, _dashboard_signing_key(management_key), algorithms=[JWT_ALGORITHM]
+            token, _management_signing_key(management_key), algorithms=[JWT_ALGORITHM]
         )
     except JWTError:
         return None
@@ -165,12 +137,6 @@ def dashboard_allowed_origins() -> List[str]:
     """
     raw = os.getenv("DASHBOARD_ORIGINS", "")
     return [o.strip().rstrip("/") for o in raw.split(",") if o.strip()]
-
-
-def has_valid_dashboard_session(request: Request) -> bool:
-    key = settings_manager.get_effective_management_key()
-    token = request.cookies.get(DASHBOARD_SESSION_COOKIE, "")
-    return verify_dashboard_session_token(token, key)
 
 
 def _ip_in_networks(ip: str, networks: List[str]) -> bool:
@@ -365,17 +331,14 @@ async def verify_management_key(
     request: Request,
     x_management_key: Optional[str] = Header(None, alias="X-Management-Key"),
     management_key: Optional[str] = Query(None),
-    vc_dashboard_session: Optional[str] = Cookie(None, alias=DASHBOARD_SESSION_COOKIE),
 ) -> str:
     """Verify Management API Key for Admin Console and /v1/management/* endpoints."""
     configured_key = settings_manager.get_effective_management_key()
     if not configured_key:
         raise HTTPException(status_code=503, detail="Management key is not configured")
 
-    # Explicit credentials take precedence over the ambient session cookie, so a
-    # caller can rotate the key from the dashboard while still holding a cookie.
-    # Blank values are treated as absent, letting a valid session or the other
-    # credential source still authenticate the request.
+    # Blank values are treated as absent, so the next credential source can
+    # still authenticate the request.
     header_key = x_management_key or ""
     if header_key.strip():
         if secrets.compare_digest(
@@ -401,11 +364,6 @@ async def verify_management_key(
             return "management-key-query"
         raise HTTPException(status_code=401, detail="Invalid or missing management key",
                             headers={"WWW-Authenticate": "ManagementKey"})
-
-    if verify_dashboard_session_token(vc_dashboard_session or "", configured_key):
-        if request.method in {"POST", "PUT", "PATCH", "DELETE"} and request.headers.get("X-Dashboard-Request") != "1":
-            raise HTTPException(status_code=403, detail="Missing X-Dashboard-Request header")
-        return "dashboard-session"
 
     raise HTTPException(status_code=401, detail="Invalid or missing management key",
                         headers={"WWW-Authenticate": "ManagementKey"})
