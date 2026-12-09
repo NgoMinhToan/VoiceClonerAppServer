@@ -5,6 +5,7 @@ from typing import Any, Dict, List, Optional
 from sqlalchemy import desc, func, select
 
 from VoiceClonerAppServer.core.database import AsyncSessionLocal
+from VoiceClonerAppServer.core.timeutil import iso_utc
 from VoiceClonerAppServer.models.db_models import ApiUsageLog
 
 logger = logging.getLogger("VoiceClonerAppServer.UsageTracker")
@@ -97,7 +98,7 @@ class UsageTracker:
             until = client_end + timedelta(minutes=tz_offset_minutes)
             granularity = "daily"
             num_buckets = 7
-            bucket_labels = [(client_start + timedelta(days=i)).strftime("%m/%d") for i in range(7)]
+            bucket_labels = [(client_start + timedelta(days=i)).strftime("%d/%m") for i in range(7)]
             bucket_duration_sec = 86400.0
         elif range_type == "30d" or (range_type is None and hours == 720):
             client_start = (client_now - timedelta(days=29)).replace(hour=0, minute=0, second=0, microsecond=0)
@@ -106,17 +107,21 @@ class UsageTracker:
             until = client_end + timedelta(minutes=tz_offset_minutes)
             granularity = "daily"
             num_buckets = 30
-            bucket_labels = [(client_start + timedelta(days=i)).strftime("%m/%d") for i in range(30)]
+            bucket_labels = [(client_start + timedelta(days=i)).strftime("%d/%m") for i in range(30)]
             bucket_duration_sec = 86400.0
         else:
             since = now_utc - timedelta(hours=hours)
             until = now_utc
             granularity = "hourly"
             num_buckets = 24
-            bucket_labels = [f"{i:02d}:00" for i in range(24)]
             bucket_duration_sec = max(1.0, (until - since).total_seconds() / 24.0)
             client_start = since - timedelta(minutes=tz_offset_minutes)
             client_end = until - timedelta(minutes=tz_offset_minutes)
+            # Rolling window: label each bucket with its start in the viewer's clock.
+            bucket_labels = [
+                (client_start + timedelta(seconds=i * bucket_duration_sec)).strftime("%H:%M")
+                for i in range(num_buckets)
+            ]
         filter_key = (key_name is not None and key_name != "all" and key_name.strip() != "")
 
         try:
@@ -165,7 +170,7 @@ class UsageTracker:
                 cache_hit_rate = round((cache_hits / int(total_reqs)) * 100, 2) if int(total_reqs) > 0 else 0.0
 
                 # Throughput RPM and CPM
-                minutes_window = max(1, hours * 60)
+                minutes_window = max(1, int((min(until, now_utc) - since).total_seconds() // 60))
                 rpm = round(int(total_reqs) / minutes_window, 2)
                 cpm = int(int(total_chars) / minutes_window)
 
@@ -244,7 +249,7 @@ class UsageTracker:
                     c_end = client_start + timedelta(seconds=(idx + 1) * cell_duration_sec)
                     activity_blocks.append({
                         "index": idx,
-                        "time_label": f"{c_start.strftime('%m/%d %H:%M')} – {c_end.strftime('%H:%M')}",
+                        "time_label": f"{c_start.strftime('%d/%m %H:%M')} – {c_end.strftime('%H:%M')}",
                         "requests": 0,
                         "success": 0,
                         "failed": 0,
@@ -512,7 +517,7 @@ class UsageTracker:
                 recent_logs = [
                     {
                         "id": row.id,
-                        "time": row.timestamp.isoformat(),
+                        "time": iso_utc(row.timestamp),
                         "key_name": row.client_key_name,
                         "endpoint": row.endpoint,
                         "worker": "Cache Hit (SHA-256)" if row.model_worker_id == "cache-hit" else (row.model_worker_id or "VieNeu-TTS v3"),
@@ -543,8 +548,8 @@ class UsageTracker:
                     "time_buckets": time_buckets,
                     "hourly_trends": hourly_trends,
                     "activity_blocks": activity_blocks,
-                    "window_start": client_start.strftime("%m/%d %H:%M"),
-                    "window_end": client_end.strftime("%m/%d %H:%M"),
+                    "window_start": client_start.strftime("%d/%m %H:%M"),
+                    "window_end": client_end.strftime("%d/%m %H:%M"),
                     "usage_by_key": usage_by_key,
                     "usage_by_model": usage_by_model,
                     "recent_logs": recent_logs,
@@ -554,7 +559,10 @@ class UsageTracker:
         except Exception as e:
             logger.warning(f"Database query failed in get_metrics_summary ({e}), calculating from memory.")
             async with self._lock:
-                logs = [l for l in self._in_memory_logs if l["timestamp"].replace(tzinfo=None) >= since]
+                logs = [
+                    l for l in self._in_memory_logs
+                    if since <= l["timestamp"].replace(tzinfo=None) < until
+                ]
                 if filter_key:
                     logs = [l for l in logs if l.get("client_key_name") == key_name]
                 total_reqs = len(logs)
@@ -567,18 +575,20 @@ class UsageTracker:
                 cache_hits = len([l for l in logs if l.get("latency_ms", 0.0) < 15.0 and l.get("status_code", 200) == 200])
                 cached_chars = sum(l["char_count"] for l in logs if l.get("latency_ms", 0.0) < 15.0 and l.get("status_code", 200) == 200)
                 cache_hit_rate = round((cache_hits / total_reqs) * 100, 2) if total_reqs > 0 else 0.0
-                minutes_window = max(1, hours * 60)
+                minutes_window = max(1, int((min(until, now_utc) - since).total_seconds() // 60))
 
                 # Fallback 32 buckets
-                now = datetime.now(timezone.utc).replace(tzinfo=None)
-                window_seconds = max(1, (now - since).total_seconds())
+                window_seconds = max(1, (until - since).total_seconds())
                 bucket_duration_sec = window_seconds / 32.0
                 time_buckets = []
                 for i in range(32):
                     b_start = since + timedelta(seconds=i * bucket_duration_sec)
                     time_buckets.append({
                         "index": i,
-                        "label": b_start.strftime("%H:%M"),
+                        # Label in the viewer's clock, not UTC.
+                        "label": (b_start - timedelta(minutes=tz_offset_minutes)).strftime(
+                            "%H:%M" if window_seconds <= 86400 else "%d/%m %H:%M"
+                        ),
                         "requests": 0,
                         "success_requests": 0,
                         "failed_requests": 0,
@@ -631,7 +641,7 @@ class UsageTracker:
                     "recent_logs": [
                         {
                             "id": l.get("id", idx + 1),
-                            "time": l["timestamp"].isoformat(),
+                            "time": iso_utc(l["timestamp"]),
                             "key_name": l.get("client_key_name", "Anonymous"),
                             "endpoint": l.get("endpoint", "/v1/speech/synthesize"),
                             "worker": "Cache Hit (SHA-256)" if l.get("model_worker_id") == "cache-hit" else (l.get("model_worker_id") or "VieNeu-TTS v3"),

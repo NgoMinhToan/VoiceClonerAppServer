@@ -6,9 +6,8 @@ claim row keyed by `transaction_id`, which makes replays idempotent.
 """
 
 import logging
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
 from typing import Optional
-from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException, status
 from sqlalchemy import func, select, update
@@ -16,7 +15,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from VoiceClonerAppServer.core.accounts import ACCOUNT_TYPE_ANONYMOUS
-from VoiceClonerAppServer.core.redis_client import BUSINESS_TIMEZONE
+from VoiceClonerAppServer.core.timeutil import business_day_start_utc
 from VoiceClonerAppServer.core.settings_manager import settings_manager
 from VoiceClonerAppServer.models.db_models import (
     AdRewardClaim,
@@ -35,17 +34,8 @@ def _account_model(account_type: str):
 
 
 def _business_day_start_utc() -> datetime:
-    """Return the start of the current business day as naive UTC.
-
-    `ad_reward_claims.created_at` stores naive UTC timestamps, and the daily
-    cap resets with the same business-day boundary as the TTS quota.
-    """
-    try:
-        tz = ZoneInfo(BUSINESS_TIMEZONE)
-    except Exception:
-        tz = timezone(timedelta(hours=7))
-    local_midnight = datetime.now(tz).replace(hour=0, minute=0, second=0, microsecond=0)
-    return local_midnight.astimezone(timezone.utc).replace(tzinfo=None)
+    """Start of the current business day as naive UTC (same boundary as the TTS quota)."""
+    return business_day_start_utc()
 
 
 def _ad_unit_suffix(ad_unit: str) -> str:
