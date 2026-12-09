@@ -123,6 +123,50 @@ def verify_dashboard_session_token(token: str, management_key: str) -> bool:
     return payload.get("type") == "dashboard" and payload.get("kv") == expected
 
 
+MANAGEMENT_ACCESS_TOKEN_TTL_SECONDS = 12 * 60 * 60
+
+
+def create_management_access_token(management_key: str) -> str:
+    """Short-lived bearer token for the standalone dashboard.
+
+    Signed with a key derived from JWT_SECRET_KEY and the management key, so
+    rotating the management key revokes every outstanding token.
+    """
+    now = datetime.now(timezone.utc)
+    payload = {
+        "sub": "management",
+        "type": "management_access",
+        "kv": hashlib.sha256(management_key.encode("utf-8")).hexdigest()[:16],
+        "iat": int(now.timestamp()),
+        "exp": int((now + timedelta(seconds=MANAGEMENT_ACCESS_TOKEN_TTL_SECONDS)).timestamp()),
+    }
+    return jwt.encode(payload, _dashboard_signing_key(management_key), algorithm=JWT_ALGORITHM)
+
+
+def decode_management_access_token(token: str, management_key: str) -> Optional[dict]:
+    if not token or not management_key:
+        return None
+    try:
+        payload = jwt.decode(
+            token, _dashboard_signing_key(management_key), algorithms=[JWT_ALGORITHM]
+        )
+    except JWTError:
+        return None
+    expected = hashlib.sha256(management_key.encode("utf-8")).hexdigest()[:16]
+    if payload.get("type") != "management_access" or payload.get("kv") != expected:
+        return None
+    return payload
+
+
+def dashboard_allowed_origins() -> List[str]:
+    """Origins allowed to call management endpoints from a browser (DASHBOARD_ORIGINS, comma-separated).
+
+    Empty means no origin restriction beyond the credentials themselves.
+    """
+    raw = os.getenv("DASHBOARD_ORIGINS", "")
+    return [o.strip().rstrip("/") for o in raw.split(",") if o.strip()]
+
+
 def has_valid_dashboard_session(request: Request) -> bool:
     key = settings_manager.get_effective_management_key()
     token = request.cookies.get(DASHBOARD_SESSION_COOKIE, "")
@@ -340,6 +384,14 @@ async def verify_management_key(
             return "management-key"
         raise HTTPException(status_code=401, detail="Invalid or missing management key",
                             headers={"WWW-Authenticate": "ManagementKey"})
+
+    authorization = request.headers.get("authorization", "")
+    if authorization.lower().startswith("bearer "):
+        bearer = authorization[7:].strip()
+        if bearer and decode_management_access_token(bearer, configured_key):
+            return "management-token"
+        raise HTTPException(status_code=401, detail="Invalid or expired management token",
+                            headers={"WWW-Authenticate": "Bearer"})
 
     query_key = management_key or ""
     if query_key.strip():
