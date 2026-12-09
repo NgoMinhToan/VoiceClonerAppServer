@@ -11,13 +11,6 @@ from datetime import datetime, timedelta, timezone
 from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 
-from VoiceClonerAppServer.api.dashboard import (
-    LOGIN_MAX_ATTEMPTS,
-    LOGIN_WINDOW_SECONDS,
-    NO_STORE_HEADERS,
-    _attempts,
-    _record_failure,
-)
 from VoiceClonerAppServer.core.redis_client import redis_client
 from VoiceClonerAppServer.core.security import (
     MANAGEMENT_ACCESS_TOKEN_TTL_SECONDS,
@@ -28,6 +21,25 @@ from VoiceClonerAppServer.core.settings_manager import settings_manager
 from VoiceClonerAppServer.core.version import GATEWAY_VERSION
 
 router = APIRouter(prefix="/v1/management", tags=["Management"])
+
+LOGIN_MAX_ATTEMPTS = 10
+LOGIN_WINDOW_SECONDS = 300
+NO_STORE_HEADERS = {"Cache-Control": "no-store"}
+
+
+def _login_key(ip: str) -> str:
+    return f"management_login:{ip}"
+
+
+async def _attempts(ip: str) -> int:
+    return int(await redis_client.get(_login_key(ip)) or 0)
+
+
+async def _record_failure(ip: str) -> int:
+    count = await redis_client.incrby(_login_key(ip), 1)
+    if count == 1:
+        await redis_client.expire(_login_key(ip), LOGIN_WINDOW_SECONDS)
+    return count
 
 
 class ManagementSessionRequest(BaseModel):
@@ -50,6 +62,7 @@ async def create_session(payload: ManagementSessionRequest, request: Request, re
             headers={**NO_STORE_HEADERS, "Retry-After": str(LOGIN_WINDOW_SECONDS)},
         )
 
+    # Compare UTF-8 bytes so non-ASCII input yields 401 instead of TypeError.
     if not secrets.compare_digest(payload.key.encode("utf-8"), configured.encode("utf-8")):
         failures = await _record_failure(ip)
         raise HTTPException(
@@ -61,7 +74,7 @@ async def create_session(payload: ManagementSessionRequest, request: Request, re
             headers=dict(NO_STORE_HEADERS),
         )
 
-    await redis_client.delete(f"dashboard_login:{ip}")
+    await redis_client.delete(_login_key(ip))
     expires_at = datetime.now(timezone.utc) + timedelta(seconds=MANAGEMENT_ACCESS_TOKEN_TTL_SECONDS)
     response.headers["Cache-Control"] = "no-store"
     return {

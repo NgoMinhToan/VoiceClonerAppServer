@@ -18,13 +18,11 @@ if str(_SERVER_DIR) not in sys.path:
 
 from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
-from fastapi.staticfiles import StaticFiles
+from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from VoiceClonerAppServer.api.ads import router as ads_router
 from VoiceClonerAppServer.api.auth import router as auth_router
-from VoiceClonerAppServer.api.dashboard import router as dashboard_router
 from VoiceClonerAppServer.api.management import router as management_router
 from VoiceClonerAppServer.api.management_session import router as management_session_router
 from VoiceClonerAppServer.api.speech import router as speech_router
@@ -36,7 +34,6 @@ from VoiceClonerAppServer.core.redis_client import redis_client
 from VoiceClonerAppServer.core.security import (
     dashboard_allowed_origins,
     ensure_secure_jwt_secret,
-    has_valid_dashboard_session,
 )
 from VoiceClonerAppServer.core.settings_manager import settings_manager
 from VoiceClonerAppServer.core.version import GATEWAY_VERSION
@@ -54,7 +51,7 @@ async def lifespan(app: FastAPI):
     settings = settings_manager.get_settings()
     if not settings_manager.get_effective_management_key():
         logger.warning(
-            "Management key is not configured; the dashboard is locked. "
+            "Management key is not configured; the management API is locked. "
             "Set MANAGEMENT_KEY or security.management_key."
         )
     lan_ip = get_local_ip()
@@ -64,7 +61,7 @@ async def lifespan(app: FastAPI):
     print(f" * Audio Standard:       48,000 Hz (48kHz WAV Studio Standard)")
     print(f" * Local Gateway URL:    http://localhost:{settings.server.port}")
     print(f" * Real Phone (LAN) URL: http://{lan_ip}:{settings.server.port}")
-    print(f" * Dashboard Console:    http://localhost:{settings.server.port}/dashboard")
+    print(" * Dashboard Console:    standalone (NgoMinhToan/VoiceClonerDashboard)")
     print(f" * Swagger API Docs:     http://localhost:{settings.server.port}/docs")
     print(f" * Upstream Workers:     {len(settings.model_workers)}")
     print(f" * Active Client Keys:   {len(settings.client_api_keys)}")
@@ -137,7 +134,7 @@ class PrivateNetworkAccessMiddleware(BaseHTTPMiddleware):
 
 class ApiKeyValidationMiddleware(BaseHTTPMiddleware):
     """
-    Validates X-API-Key on /v1/* client endpoints (excluding /v1/management and /v1/dashboard).
+    Validates X-API-Key on /v1/* client endpoints (excluding /v1/management).
     When require_client_api_key is True, all client requests must provide a valid active key.
     Even with a valid User Bearer token, requests without or with an invalid client key are rejected.
     """
@@ -146,7 +143,6 @@ class ApiKeyValidationMiddleware(BaseHTTPMiddleware):
             request.method != "OPTIONS"
             and request.url.path.startswith("/v1/")
             and not request.url.path.startswith("/v1/management")
-            and not request.url.path.startswith("/v1/dashboard")
         ):
             settings = settings_manager.get_settings()
             x_api_key = request.headers.get("x-api-key") or request.query_params.get("api_key")
@@ -183,12 +179,12 @@ class DashboardOriginMiddleware(BaseHTTPMiddleware):
 
     Only applies when DASHBOARD_ORIGINS is set and the request carries an
     Origin header (i.e. comes from a browser). Requests from the gateway's own
-    origin (the legacy built-in dashboard) and non-browser clients pass.
+    origin (for example Swagger UI at /docs) and non-browser clients pass.
     """
     async def dispatch(self, request: Request, call_next):
         path = request.url.path
         origin = (request.headers.get("origin") or "").rstrip("/")
-        if origin and (path.startswith("/v1/management") or path.startswith("/v1/dashboard")):
+        if origin and path.startswith("/v1/management"):
             allowed = dashboard_allowed_origins()
             if allowed and origin not in allowed:
                 own_host = request.headers.get("host", "")
@@ -214,18 +210,9 @@ app.add_middleware(ApiKeyValidationMiddleware)
 app.add_middleware(DashboardOriginMiddleware)
 
 
-# Static files directory
-STATIC_DIR = _SERVER_DIR / "static"
-STATIC_DIR.mkdir(parents=True, exist_ok=True)
-DASHBOARD_DIR = STATIC_DIR / "dashboard"
-DASHBOARD_DIR.mkdir(parents=True, exist_ok=True)
-
-app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
-
 # Include Routers
 app.include_router(ads_router)
 app.include_router(auth_router)
-app.include_router(dashboard_router)
 app.include_router(management_session_router)
 app.include_router(management_router)
 app.include_router(speech_router)
@@ -234,41 +221,15 @@ app.include_router(voices_router)
 app.include_router(system_router)
 
 
-@app.get("/dashboard")
-async def serve_dashboard(request: Request):
-    if not has_valid_dashboard_session(request):
-        return RedirectResponse(url="/dashboard/login", status_code=303)
-    dashboard_index = DASHBOARD_DIR / "index.html"
-    if dashboard_index.exists():
-        return HTMLResponse(
-            content=dashboard_index.read_text(encoding="utf-8"),
-            headers={"Cache-Control": "no-store"},
-        )
-    return HTMLResponse(
-        content="<h1>Voice Cloner Management Console</h1><p>Dashboard UI initializing...</p>",
-        headers={"Cache-Control": "no-store"},
-    )
-
-
-@app.get("/dashboard/login")
-async def serve_dashboard_login(request: Request):
-    if has_valid_dashboard_session(request):
-        return RedirectResponse(url="/dashboard", status_code=303)
-    login_page = DASHBOARD_DIR / "login.html"
-    if login_page.exists():
-        return HTMLResponse(
-            content=login_page.read_text(encoding="utf-8"),
-            headers={"Cache-Control": "no-store"},
-        )
-    return HTMLResponse(
-        content="<h1>Voice Cloner Management Console</h1><p>Login page unavailable.</p>",
-        headers={"Cache-Control": "no-store"},
-    )
-
-
-@app.get("/", response_class=RedirectResponse)
-async def root_redirect():
-    return RedirectResponse(url="/dashboard")
+@app.get("/")
+async def root():
+    """Describe the gateway. The management console is a separate app."""
+    return {
+        "service": "VoiceClonerAppServer",
+        "version": GATEWAY_VERSION,
+        "docs": "/docs",
+        "dashboard": "https://github.com/NgoMinhToan/VoiceClonerDashboard",
+    }
 
 
 if __name__ == "__main__":

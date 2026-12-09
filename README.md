@@ -1,10 +1,10 @@
 # VoiceClonerAppServer
 
-API gateway, reverse proxy, quota controller, and management console for the Voice Cloner platform. It fronts any number of stateless TTS workers that implement the Voice API contract.
+API gateway, reverse proxy, quota controller, and management API for the Voice Cloner platform. It fronts any number of stateless TTS workers that implement the Voice API contract.
 
 - Port: `8000`
 - Stack: FastAPI, SQLAlchemy async (PostgreSQL with SQLite fallback), Redis with in-memory fallback
-- Dashboard: `http://localhost:8000/dashboard` (requires a management-key login)
+- Dashboard: separate app, [VoiceClonerDashboard](https://github.com/NgoMinhToan/VoiceClonerDashboard)
 - Swagger: `http://localhost:8000/docs`
 
 ## Architecture
@@ -41,39 +41,29 @@ VoiceClonerAppServer ── dynamic voice discovery ──► workers
 | :--- | :--- | :--- |
 | Management key | `X-Management-Key` | `/v1/management/*` |
 | Management token | `Authorization: Bearer <token>` from `POST /v1/management/session` | `/v1/management/*` from the standalone dashboard ([VoiceClonerDashboard](https://github.com/NgoMinhToan/VoiceClonerDashboard)) |
-| Dashboard session | `vc_dashboard_session` cookie | `/dashboard` and `/v1/management/*` calls made by the legacy built-in console |
 | Client API key | `X-API-Key: vc_live_...` | All `/v1/*` client routes |
 | User token | `Authorization: Bearer <JWT>` | Speech, preview, clone, profile |
 | Worker key | `X-API-Key: vtts_worker_...` | Gateway → worker calls |
 
 When `security.require_client_api_key` is true, every `/v1/*` request except management requires a valid active client key, even if a user token is present.
 
-### Dashboard authentication
+### Management authentication
 
-The console is not public: `/dashboard` redirects to `/dashboard/login` unless the request carries a valid session cookie. The login form exchanges the management key at `POST /v1/dashboard/session` for an `HttpOnly`, `SameSite=Strict` session cookie (`vc_dashboard_session`, 8-hour lifetime, `Path=/`). The key is never returned to the browser and is not written to `localStorage`; the console cannot read or rotate it.
+The gateway serves no console of its own. The management UI is [VoiceClonerDashboard](https://github.com/NgoMinhToan/VoiceClonerDashboard), which talks to the gateway only through `/v1/management/*`.
 
 - Set the key through the `MANAGEMENT_KEY` environment variable (recommended, takes precedence over config and is never persisted to `config/settings.json`), or leave `security.management_key` in `config/settings.json` as a file-based fallback. Generate a key with:
   ```bash
   python -c "import secrets; print(secrets.token_urlsafe(32))"
   ```
-- Set `DASHBOARD_COOKIE_SECURE=true` when the gateway is served over HTTPS so the cookie carries the `Secure` flag.
-- If the effective key is empty the dashboard fails closed: unkeyed login (`POST /v1/dashboard/session`) returns `503`, `GET /v1/dashboard/session` reports `401` (unauthenticated), and `/dashboard` keeps redirecting to the login page. Any non-blank configured value is used verbatim; the server has no notion of old or new keys.
-- Login attempts are rate limited per client IP: 10 failed attempts per 5 minutes, then `429`.
-- The console cannot change the key. When the key comes from `config/settings.json`, an operator can rotate it with `PUT /v1/management/settings` authenticated by `X-Management-Key`. When it comes from `MANAGEMENT_KEY`, update the environment variable and restart the gateway (existing sessions become invalid because the cookie is signed with the key).
+- `POST /v1/management/session` with `{"key": "<management key>"}` returns `{access_token, token_type: "bearer", expires_in, expires_at, server_version}`. The token lives 12 hours. No cookie is set, and the key is never returned.
+- Send it as `Authorization: Bearer <token>` on every management call. Scripts can keep using `X-Management-Key`.
+- Tokens are signed with a key derived from `JWT_SECRET_KEY` and the management key, so changing the management key revokes every token. User JWTs and tokens of any other type are rejected.
+- Failed logins are rate limited per client IP: 10 per 5 minutes, then `429`. A `401` reports `detail.attempts_left`.
+- A bearer token cannot rotate the management key (`403`). When the key comes from `config/settings.json`, rotate it with `PUT /v1/management/settings` authenticated by `X-Management-Key`. When it comes from `MANAGEMENT_KEY`, update the environment variable and restart the gateway.
+- If the effective key is empty, management fails closed: `POST /v1/management/session` and every management route return `503`. Any non-blank configured value is used verbatim; the server has no notion of old or new keys.
+- Set `DASHBOARD_ORIGINS` to a comma-separated list of origins (for example `https://dashboard.minhtoan.dev,http://localhost:5173`) to reject browser calls to `/v1/management/*` from any other origin with `403`. Requests without an `Origin` header (scripts, CLI) and requests from the gateway's own origin (Swagger UI at `/docs`) are unaffected. When unset, no origin check applies.
 
-### Standalone dashboard authentication
-
-The management console is moving to its own repository, [VoiceClonerDashboard](https://github.com/NgoMinhToan/VoiceClonerDashboard), which talks to the gateway only through `/v1/management/*`.
-
-- `POST /v1/management/session` with `{"key": "<management key>"}` returns `{access_token, token_type: "bearer", expires_in, expires_at, server_version}`. The token lives 12 hours. No cookie is set.
-- Send it as `Authorization: Bearer <token>` on every management call. It needs no `X-Dashboard-Request` header because it is never sent automatically by the browser.
-- Tokens are signed with a key derived from `JWT_SECRET_KEY` and the management key, so changing the management key revokes every token. User JWTs and cookie session tokens are rejected as bearer tokens.
-- Failed logins share the dashboard rate limit (10 per 5 minutes per IP). A `401` reports `detail.attempts_left`.
-- Set `DASHBOARD_ORIGINS` to a comma-separated list of origins (for example `https://dashboard.minhtoan.dev,http://localhost:5173`) to reject browser calls to `/v1/management/*` and `/v1/dashboard/*` from any other origin with `403`. Requests without an `Origin` header (scripts, CLI) and requests from the gateway's own origin (the legacy console) are unaffected. When unset, no origin check applies.
-
-The built-in `/dashboard` keeps working until the standalone dashboard replaces it.
-
-Migration note: a config file that still holds the historical default `vc_admin_secret_key_123` is accepted verbatim, like any other value. Because that string is public in the repository history, replace it with a newly generated key for any reachable deployment. Browsers may still hold the obsolete `vc_management_key` `localStorage` entry; clearing it is safe — the key is never handled by the console anymore.
+Upgrade note (1.17.0): the built-in `/dashboard`, `/dashboard/login`, `/v1/dashboard/session`, the `vc_dashboard_session` cookie and `DASHBOARD_COOKIE_SECURE` are removed. `GET /` now returns a short JSON description instead of redirecting. A config file that still holds the historical default `vc_admin_secret_key_123` is accepted verbatim; because that string is public in the repository history, replace it with a newly generated key for any reachable deployment.
 
 ## Configuration
 
@@ -98,8 +88,7 @@ Environment variables cover infrastructure and deployment only:
 | `DATABASE_URL` | `postgresql+asyncpg://voice_user:voice_pass@db:5432/voicecloner` | Primary database |
 | `REDIS_URL` | `redis://redis:6379/0` | Quota, rate limit, token blacklist |
 | `CONFIG_PATH` | `/app/VoiceClonerAppServer/config/settings.json` | Settings file |
-| `MANAGEMENT_KEY` | empty | Dashboard/management key; overrides `security.management_key` and is never written to disk |
-| `DASHBOARD_COOKIE_SECURE` | `false` | Set to `true` behind HTTPS so the session cookie is `Secure` |
+| `MANAGEMENT_KEY` | empty | Management key; overrides `security.management_key` and is never written to disk |
 | `DASHBOARD_ORIGINS` | empty | Comma-separated browser origins allowed to call the management API (standalone dashboard). Empty disables the check |
 | `JWT_SECRET_KEY` | **required** | Token signing key (at least 32 characters). The gateway refuses to start when it is unset, shorter, or the public development default |
 | `ALLOW_INSECURE_JWT_SECRET` | empty | Set to `1` only for local development to start with the development default key |
@@ -162,12 +151,8 @@ Environment variables cover infrastructure and deployment only:
 | :--- | :--- | :--- |
 | `GET` | `/health` | Container liveness |
 | `GET` | `/v1/system/status` | Hardware, backend, worker capacity summary |
-| `GET` | `/dashboard` | Dark management console shell (7 tabs); redirects to `/dashboard/login` without a session |
-| `GET` | `/dashboard/login` | Login page for the console |
-| `POST` | `/v1/dashboard/session` | Exchange the management key for an HttpOnly session cookie |
-| `GET`, `DELETE` | `/v1/dashboard/session` | Report or clear the current dashboard session |
 
-### Management — `/v1/management` (management key, bearer token or dashboard session)
+### Management — `/v1/management` (management key or bearer token)
 
 | Method | Path | Purpose |
 | :--- | :--- | :--- |
@@ -241,7 +226,7 @@ python main.py
 pytest tests/ -v
 ```
 
-The suite covers auth and token revocation, 3-tier key enforcement, per-user quotas and limits, cache flows, singleflight and unbilled claims, worker health and retry behavior, clone reference resolution, settings hot reload, dashboard delivery, and Docker packaging.
+The suite covers auth and token revocation, 3-tier key enforcement, per-user quotas and limits, cache flows, singleflight and unbilled claims, worker health and retry behavior, clone reference resolution, settings hot reload, management authentication, and Docker packaging.
 
 Enable the pre-push hook once:
 

@@ -137,7 +137,7 @@ async def update_settings(
             # The environment key must never be written to disk, even if the
             # caller submits a value that happens to match it.
             security_update.pop("management_key", None)
-            if principal == "dashboard-session":
+            if principal == "management-token":
                 raise HTTPException(
                     status_code=403,
                     detail="Rotate the management key with X-Management-Key or the environment",
@@ -146,7 +146,8 @@ async def update_settings(
                 status_code=409,
                 detail="Management key is managed by the environment",
             )
-        elif principal == "dashboard-session":
+        elif principal == "management-token":
+            # A leaked 12-hour dashboard token must not be able to lock the owner out.
             raise HTTPException(
                 status_code=403,
                 detail="Rotate the management key with X-Management-Key or the environment",

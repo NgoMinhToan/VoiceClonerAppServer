@@ -4,13 +4,13 @@ Guidance for AI agents working in the gateway repository.
 
 ## Architecture
 
-- `main.py` — FastAPI app, lifespan (DB init, discovery, health monitor), PNA middleware, client-key middleware, static dashboard mount.
-- `api/` — `auth.py`, `voices.py`, `speech.py`, `management.py`, `system.py`, `dashboard.py` (session login/logout router).
-- `core/` — `database.py`, `redis_client.py` (quota/rate limit/blacklist), `settings_manager.py` (hot reload), `security.py` (JWT, key dependencies, and the dashboard session-cookie dependency).
+- `main.py` — FastAPI app, lifespan (DB init, discovery, health monitor), PNA middleware, client-key middleware, dashboard origin guard.
+- `api/` — `auth.py`, `voices.py`, `speech.py`, `management.py`, `system.py`, `management_session.py` (management key → bearer token).
+- `core/` — `database.py`, `redis_client.py` (quota/rate limit/blacklist), `settings_manager.py` (hot reload), `security.py` (JWT, key dependencies, management bearer tokens, `DASHBOARD_ORIGINS`).
 - `services/` — dispatcher, voice discovery, cache, singleflight, per-user limiter, clone reference, usage tracker.
 - `models/` — SQLAlchemy models and Pydantic schemas.
 - `config/settings.json` — runtime source of truth for keys, workers, limits, cache.
-- `static/dashboard/` — vanilla JS/CSS/HTML management console.
+- The management UI is a separate repository (VoiceClonerDashboard); this gateway serves no UI.
 
 ## Commands
 
@@ -26,8 +26,8 @@ From the repository root, use `.\.venv\Scripts\python.exe -m pytest VoiceClonerA
 
 ## Invariants
 
-- `/v1/*` requires a valid client key; management paths require `X-Management-Key` or a dashboard session cookie; speech/preview/clone require a user JWT.
-- `/dashboard` requires a session cookie minted from the management key; the key is never sent to clients.
+- `/v1/*` requires a valid client key; management paths require `X-Management-Key` or a bearer token from `POST /v1/management/session`; speech/preview/clone require a user JWT.
+- The management key is never returned to clients; bearer tokens are revoked by rotating it and cannot rotate it themselves.
 - An empty effective management key (`MANAGEMENT_KEY` and `security.management_key` both unset) fails closed (`503`).
 - Voice ownership (IDOR) is checked before cache or in-flight lookups.
 - Cache key: `sha256(voice_id:normalized_text:smart_pause:e{emotion}:48000hz)`; never add speed or pitch, and always send workers speed 1.0 / pitch 0 (the player applies them).

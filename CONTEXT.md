@@ -4,7 +4,7 @@ Current state of the gateway. Git history is the changelog.
 
 ## 1. Role
 
-Central API gateway and reverse proxy for the Voice Cloner platform. It terminates client authentication, enforces quotas and rate limits, caches audio, selects workers, and serves the management dashboard.
+Central API gateway and reverse proxy for the Voice Cloner platform. It terminates client authentication, enforces quotas and rate limits, caches audio, selects workers, and exposes the management REST API used by the standalone VoiceClonerDashboard.
 
 - Port: `8000`
 - Configuration: `config/settings.json`, hot-reloaded on modification
@@ -39,7 +39,7 @@ Central API gateway and reverse proxy for the Voice Cloner platform. It terminat
 
 ## 3. Security and Limits
 
-- 3-tier keys plus user JWTs. All `/v1/*` client routes require an active client key; management routes accept `X-Management-Key`, a bearer token from `POST /v1/management/session`, the `management_key` query, or a dashboard session cookie; speech, preview, and clone require a user token.
+- 3-tier keys plus user JWTs. All `/v1/*` client routes require an active client key; management routes accept `X-Management-Key`, a bearer token from `POST /v1/management/session`, or the `management_key` query; speech, preview, and clone require a user token.
 - Access tokens carry an `acct` claim (`user` or `anonymous`) and resolve against `users` or `anonymous_users`; refresh preserves `acct`, and legacy tokens without the claim are treated as normal users.
 - Anonymous install accounts live in the separate `anonymous_users` table, keyed by the unique client-generated UUID `install_id` with the synthetic email `anon+<install_id>@anonymous.local`. `POST /v1/auth/anonymous` creates or resumes the account and recreates it if the row is missing (a desync after a database reset), rather than failing. New accounts use `default_anonymous_limits` with `max_cloned_slots = 0`; profile responses expose `bonus_tts_chars`.
 - Anonymous signups are rate-limited per IP per business day (`anon_signup:{ip}:{date}` in Redis, `anonymous_signup_per_ip_per_day`); only new accounts count, and `X-Forwarded-For` is honored only when `trust_forwarded_for` is enabled. With `trusted_proxies` (CIDRs) set, the header is used only when the direct peer is a trusted proxy, and trusted hops are skipped from the right. `client_ip_header` (e.g. `CF-Connecting-IP`) names a CDN-set header that takes precedence over `X-Forwarded-For` under the same trust check; behind Cloudflare the rightmost `X-Forwarded-For` hop is a Cloudflare edge, so this header is what identifies the client. Behind a reverse proxy without forwarding trust, every caller shares the proxy's IP and therefore one signup bucket.
@@ -81,14 +81,11 @@ Central API gateway and reverse proxy for the Voice Cloner platform. It terminat
 
 ## 6. Dashboard
 
-- `/dashboard` is a 7-tab dark console: Overview, Analysis, Realtime, Request Events, Voice Workers, API Keys, Settings.
-- `/dashboard` requires a session cookie minted from the management key; unauthenticated requests redirect (`303`) to `/dashboard/login`. The console never sees or stores the key: `POST /v1/dashboard/session` verifies it server-side and sets an `HttpOnly`, `SameSite=Strict` cookie (8 h, `Secure` via `DASHBOARD_COOKIE_SECURE`).
-- The management key comes from `MANAGEMENT_KEY` (never persisted) or `config/settings.json` and is used verbatim; the server keeps no history or notion of old keys. Only an empty or whitespace-only value counts as unset. Settings API responses redact the key and the console cannot rotate it (rotating a config-file key uses `PUT /v1/management/settings` with `X-Management-Key`). An empty effective key fails closed: unkeyed login returns `503`, while `GET /v1/dashboard/session` returns `401`; the dashboard stays locked.
-- The console is being replaced by the standalone VoiceClonerDashboard repository. It logs in with `POST /v1/management/session` (management key → 12 h bearer token signed with a key derived from `JWT_SECRET_KEY` + management key, type `management_access`) and calls `/v1/management/*` with `Authorization: Bearer`. Endpoints added for it: `whoami`, `system/info`, `events` (server-side filters and offset paging), `events/export`, `cache/stats`, `keys/usage`, `PATCH keys/{id}`, `PATCH workers/{id}`. `DashboardOriginMiddleware` rejects browser calls to management paths from origins outside `DASHBOARD_ORIGINS` (unset = no check; no `Origin` header or the gateway's own host always pass). The built-in `/dashboard` and cookie flow stay until the new dashboard is live.
-- Metrics are backed by `api_usage_logs` and `/v1/management/metrics/{summary,analysis}`.
-- Calendar day bounds honor a client timezone offset; the activity heatmap maps requests to discrete time blocks.
-- Settings edits ad rewards (enabled, chars per ad, daily ad cap where `0` disables all rewards, rewarded/allowed ad unit IDs, SSV verifier URL) and default anonymous limits; anonymous clone slots are fixed and shown disabled at 0.
-- The anonymous accounts table lists masked email, install ID, today's usage, limits, and bonus characters. Edit sends `full_name` plus per-account limits (never `max_cloned_slots`); Delete removes the account.
+- The console lives in its own repository, VoiceClonerDashboard (React, nginx image). The gateway serves no UI: `GET /` returns a JSON description, and `/dashboard`, `/v1/dashboard/session` and the `vc_dashboard_session` cookie were removed in 1.17.0.
+- The dashboard logs in with `POST /v1/management/session` (management key → 12 h bearer token, type `management_access`, signed with HMAC(`JWT_SECRET_KEY`, management key)) and calls `/v1/management/*` with `Authorization: Bearer`. Rotating the management key revokes every token. Failed logins: 10 per 5 minutes per IP, then `429`.
+- The management key comes from `MANAGEMENT_KEY` (never persisted) or `config/settings.json` and is used verbatim; only an empty or whitespace-only value counts as unset, and an empty key fails closed (`503`). Settings responses redact the key. A bearer token cannot rotate it (`403`); rotation needs `X-Management-Key`, or the environment.
+- Endpoints for the dashboard: `whoami`, `system/info`, `events` (server-side filters, offset paging), `events/export`, `cache/stats`, `keys/usage`, `PATCH keys/{id}`, `PATCH workers/{id}`; `workers` reports `active_jobs` and the last error.
+- `DashboardOriginMiddleware` rejects browser calls to `/v1/management/*` from origins outside `DASHBOARD_ORIGINS` (unset = no check; no `Origin` header or the gateway's own host always pass).
 
 ## 7. Known Constraints and Gaps
 
