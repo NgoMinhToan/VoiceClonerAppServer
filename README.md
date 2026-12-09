@@ -180,7 +180,7 @@ Environment variables cover infrastructure and deployment only:
 | `PATCH` | `/keys/{key_id}` | Rename a key or change its daily character limit |
 | `DELETE` | `/keys/{key_id}` | Delete a key |
 | `PATCH` | `/keys/{key_id}/toggle` | Enable/disable a key |
-| `GET`, `POST` | `/workers` | List/create workers |
+| `GET`, `POST` | `/workers` | List (with health, breaker state, `active_jobs`, last error and a live ping) / create workers |
 | `PATCH` | `/workers/{worker_id}` | Edit URL, secret, max concurrency or active flag |
 | `DELETE` | `/workers/{worker_id}` | Delete a worker |
 | `PATCH` | `/workers/{worker_id}/toggle` | Enable/disable a worker |

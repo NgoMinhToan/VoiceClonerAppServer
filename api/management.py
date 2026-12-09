@@ -211,6 +211,9 @@ async def list_workers():
             "is_active": worker.is_active,
             "routing_healthy": health["healthy"],
             "circuit_state": health["circuit_state"],
+            "active_jobs": int(health.get("active_jobs", 0)),
+            "consecutive_failures": int(health.get("consecutive_failures", 0)),
+            "last_error": health.get("last_error"),
             "telemetry": ping,
         }
 

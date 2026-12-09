@@ -275,6 +275,9 @@ def test_patch_worker_edits_in_place():
         assert worker.api_key == ""
         assert worker.is_active is True
         assert client.patch("/v1/management/workers/missing-xyz", headers=HEADERS, json={}).status_code == 404
+        listed = next(w for w in client.get("/v1/management/workers", headers=HEADERS).json() if w["id"] == worker_id)
+        assert listed["active_jobs"] == 0
+        assert "consecutive_failures" in listed and "last_error" in listed
     finally:
         client.delete(f"/v1/management/workers/{worker_id}", headers=HEADERS)
 
