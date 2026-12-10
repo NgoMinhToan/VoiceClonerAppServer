@@ -340,3 +340,19 @@ def test_worker_config_ignores_legacy_weight():
     assert w.max_concurrent == 2
 
 
+
+
+def test_invalid_settings_update_returns_422_with_cors_and_keeps_settings():
+    key = settings_manager.get_settings().security.management_key
+    before = settings_manager.get_settings().default_user_limits.daily_tts_char_limit
+    res = client.put(
+        "/v1/management/settings",
+        headers={"X-Management-Key": key, "Origin": "http://localhost:3100"},
+        json={"default_user_limits": {"daily_tts_char_limit": 10}},
+    )
+    assert res.status_code == 422
+    detail = res.json()["detail"]
+    assert isinstance(detail, list) and detail
+    assert detail[0]["loc"][:2] == ["default_user_limits", "daily_tts_char_limit"]
+    assert "access-control-allow-origin" in {k.lower() for k in res.headers}
+    assert settings_manager.get_settings().default_user_limits.daily_tts_char_limit == before

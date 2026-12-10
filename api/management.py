@@ -3,7 +3,7 @@ import logging
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Union
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy import delete, desc, func, select
 
 from VoiceClonerAppServer.core.settings_manager import (
@@ -132,7 +132,15 @@ async def update_settings(
             # request to disable management access; the server applies no other
             # filtering or special-casing to the configured key.
             security_update["management_key"] = requested_key
-    settings_manager.update_settings(updates)
+    try:
+        settings_manager.update_settings(updates)
+    except ValidationError as exc:
+        # An unhandled error becomes a 500 outside the CORS middleware, which
+        # browsers report as a network failure. Answer 422 like FastAPI does.
+        raise HTTPException(
+            status_code=422,
+            detail=exc.errors(include_url=False, include_context=False, include_input=False),
+        )
     return serialize_settings(settings_manager.get_settings())
 
 
