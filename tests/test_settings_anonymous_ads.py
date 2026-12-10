@@ -22,3 +22,17 @@ def test_update_settings_accepts_anonymous_and_ads_blocks(tmp_path):
     assert updated.default_anonymous_limits.daily_tts_char_limit == 12345
     assert updated.ad_rewards.enabled is True
     assert updated.ad_rewards.chars_per_ad == 500
+
+
+def test_daily_tts_char_limit_minimum_is_250():
+    import pytest
+    from pydantic import ValidationError
+    from VoiceClonerAppServer.api.management import UpdateUserRequest
+    from VoiceClonerAppServer.core.settings_manager import DefaultUserLimitsConfig
+
+    assert DefaultUserLimitsConfig(daily_tts_char_limit=250).daily_tts_char_limit == 250
+    assert DefaultAnonymousLimitsConfig(daily_tts_char_limit=250).daily_tts_char_limit == 250
+    assert UpdateUserRequest(daily_tts_char_limit=250).daily_tts_char_limit == 250
+    for model in (DefaultUserLimitsConfig, DefaultAnonymousLimitsConfig, UpdateUserRequest):
+        with pytest.raises(ValidationError):
+            model(daily_tts_char_limit=249)
