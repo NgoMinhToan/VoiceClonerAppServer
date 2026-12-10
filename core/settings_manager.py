@@ -63,7 +63,7 @@ class ModelWorkerConfig(BaseModel):
 
 class ConcurrencyConfig(BaseModel):
     model_config = ConfigDict(extra="ignore")
-    daily_tts_char_limit: Optional[int] = Field(100000, ge=1000)
+    daily_tts_char_limit: Optional[int] = Field(100000, ge=250)
     rate_limit_requests_per_minute: Optional[int] = Field(60, ge=1)
     max_preview_char_limit: Optional[int] = Field(250, ge=10, le=5000)
     max_speech_char_limit: Optional[int] = Field(2000, ge=100, le=10000)
@@ -71,7 +71,7 @@ class ConcurrencyConfig(BaseModel):
 
 class DefaultUserLimitsConfig(BaseModel):
     max_cloned_slots: int = Field(3, ge=1, le=100)
-    daily_tts_char_limit: int = Field(50000, ge=1000)
+    daily_tts_char_limit: int = Field(50000, ge=250)
     rate_limit_requests_per_minute: int = Field(60, ge=1, le=1000)
     max_speech_char_limit: int = Field(2000, ge=100, le=10000)
     max_preview_char_limit: int = Field(250, ge=10, le=5000)
@@ -81,7 +81,7 @@ class DefaultUserLimitsConfig(BaseModel):
 
 class DefaultAnonymousLimitsConfig(BaseModel):
     max_cloned_slots: int = Field(0, ge=0, le=100)
-    daily_tts_char_limit: int = Field(50000, ge=1000)
+    daily_tts_char_limit: int = Field(50000, ge=250)
     rate_limit_requests_per_minute: int = Field(60, ge=1, le=1000)
     max_speech_char_limit: int = Field(2000, ge=100, le=10000)
     max_preview_char_limit: int = Field(250, ge=10, le=5000)

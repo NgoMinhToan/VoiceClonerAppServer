@@ -66,7 +66,7 @@ class CreateWorkerRequest(BaseModel):
 
 class UpdateUserRequest(BaseModel):
     max_cloned_slots: Optional[int] = Field(None, ge=1, le=100)
-    daily_tts_char_limit: Optional[int] = Field(None, ge=1000)
+    daily_tts_char_limit: Optional[int] = Field(None, ge=250)
     rate_limit_requests_per_minute: Optional[int] = Field(None, ge=1, le=1000)
     max_speech_char_limit: Optional[int] = Field(None, ge=100, le=10000)
     max_preview_char_limit: Optional[int] = Field(None, ge=10, le=5000)
